@@ -9,8 +9,8 @@ it together, from computer to computer, over Octropy. No account, no server, not
 ## Whose work this is
 
 Octropy Design is a changed version of **[doop](https://github.com/doop-design/doop)**, the open-source design canvas by Kevin Goedecke and the doop
-contributors. What it can do and how it feels come from them; thank you. We rebuilt it in Rust so that it needs no server and no account. They did not
-make or approve this version, and "doop" and its logo are theirs. Everything that came along from others is in [NOTICE.md](NOTICE.md).
+contributors. What it can do and how it feels come from them; thank you. We rebuilt it in Rust for performance and efficiency, and made it
+compatible with Octropy. They did not make or approve this version, and "doop" and its logo are theirs. Everything that came along from others is in [NOTICE.md](NOTICE.md).
 
 Octropy, the program that connects you with your friends, is separate, closed source, and not in this repository. The installers bring it along.
 Without it everything but working together works.

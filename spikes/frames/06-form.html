@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Checkout form</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:40px;font:15px/1.5 -apple-system,system-ui,sans-serif;background:#eef1f5;color:#1c2430}
+form{background:#fff;border-radius:18px;padding:32px;box-shadow:0 1px 3px rgba(20,30,50,.12),0 24px 48px -24px rgba(20,30,50,.25)}
+h1{font-size:24px;margin:0 0 4px;letter-spacing:-.02em}p{margin:0 0 24px;color:#68758a}
+fieldset{border:0;padding:0;margin:0 0 22px;display:grid;grid-template-columns:1fr 1fr;gap:14px}
+label{display:grid;gap:6px;font-weight:500;font-size:13px}.wide{grid-column:1/-1}
+input:not([type]),input[type=email],select,textarea{font:inherit;font-size:15px;padding:10px 12px;border:1px solid #cdd5df;border-radius:10px;background:#fff;color:inherit;width:100%}
+input::placeholder{color:#a3aebd}
+input.focus{border-color:#2f6fed;box-shadow:0 0 0 4px rgba(47,111,237,.18);outline:0}
+input:invalid{border-color:#e5484d}
+.opt{display:flex;align-items:center;gap:10px;font-weight:400;font-size:15px;padding:12px 14px;border:1px solid #cdd5df;border-radius:12px}
+.opt:has(input:checked){border-color:#2f6fed;background:#f3f7ff}
+.opt span{margin-left:auto;color:#68758a}
+.switch{appearance:none;-webkit-appearance:none;width:42px;height:24px;border-radius:12px;background:#cdd5df;position:relative;margin:0}
+.switch::after{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:#fff}
+.switch:checked{background:#22a06b}.switch:checked::after{left:21px}
+progress,input[type=range]{width:100%;accent-color:#2f6fed}
+button{width:100%;border:0;border-radius:12px;padding:14px;font:600 16px system-ui;color:#fff;background:linear-gradient(#3f7cf5,#2560dd)}
+</style>
+</head>
+<body>
+<form>
+<h1>Delivery</h1><p>Step 2 of 3</p><progress value="2" max="3" style="margin:-14px 0 20px"></progress>
+<fieldset>
+<label>First name<input value="Femke"></label><label>Last name<input class="focus" value="de Wit"></label>
+<label class="wide">Email<input type="email" value="not an address"></label>
+<label class="wide">Street<input placeholder="Street and number"></label>
+<label>Postcode<input value="2000"></label><label>Country<select><option>Belgium</option><option>Netherlands</option></select></label>
+<label class="wide">Note for the driver<textarea rows="3">The bell does not work.
+Please knock.</textarea></label>
+</fieldset>
+<fieldset style="grid-template-columns:1fr">
+<label class="opt"><input type="radio" name="s" checked> Standard <span>free</span></label>
+<label class="opt"><input type="radio" name="s"> Tomorrow <span>€ 6.95</span></label>
+<label class="opt"><input type="checkbox" checked> Pack it as a gift <span><input type="checkbox" class="switch" checked></span></label>
+<label>Tip<input type="range" value="35"></label>
+</fieldset>
+<button type="button">Continue to payment</button>
+</form>
+</body>
+</html>

@@ -1,0 +1,6 @@
+/target/
+/reference/
+.DS_Store
+*.log
+/spikes/frames/READY
+.claude/

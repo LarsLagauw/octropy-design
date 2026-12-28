@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Music, now playing</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{width:390px;height:844px;overflow:hidden;font-family:-apple-system,"SF Pro Text",system-ui,sans-serif;color:#fff;position:relative;background:#1a0b2e}
+.blob{position:absolute;border-radius:50%;filter:blur(60px)}
+.a{width:320px;height:320px;left:-80px;top:-40px;background:#ff2e93}.b{width:300px;height:300px;right:-90px;top:220px;background:#ff8c42}.c{width:360px;height:360px;left:-40px;bottom:-80px;background:#3a0ca3}
+.bar{position:absolute;inset:0 0 auto;height:54px;display:flex;justify-content:space-between;align-items:end;padding:0 30px 6px;font-weight:600;font-size:16px}
+.cover{position:absolute;left:32px;right:32px;top:100px;aspect-ratio:1;border-radius:24px;background:conic-gradient(from 210deg,#f72585,#7209b7,#4361ee,#4cc9f0,#f72585);box-shadow:0 30px 60px -10px rgba(0,0,0,.55);display:grid;place-items:center}
+.cover::before{content:"";width:46%;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle,#1a0b2e 0 18%,transparent 18.5%),repeating-radial-gradient(circle,#0008 0 3px,#0004 3px 6px)}
+.glass{position:absolute;left:16px;right:16px;bottom:34px;padding:26px 24px 22px;border-radius:32px;background:rgba(255,255,255,.14);-webkit-backdrop-filter:blur(24px) saturate(160%);backdrop-filter:blur(24px) saturate(160%);border:1px solid rgba(255,255,255,.25)}
+h1{font-size:25px;letter-spacing:-.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.by{opacity:.75;margin:4px 0 22px}
+.track{height:6px;border-radius:3px;background:rgba(255,255,255,.25);position:relative}.track i{position:absolute;inset:0 62% 0 0;border-radius:3px;background:#fff}.track b{position:absolute;left:38%;top:50%;width:16px;height:16px;border-radius:50%;background:#fff;transform:translate(-50%,-50%);box-shadow:0 2px 8px rgba(0,0,0,.4)}
+.time{display:flex;justify-content:space-between;font-size:12px;opacity:.7;margin:8px 0 20px;font-variant-numeric:tabular-nums}
+.ctl{display:flex;justify-content:space-between;align-items:center;padding:0 12px}
+.play{width:68px;height:68px;border-radius:50%;background:#fff;display:grid;place-items:center}
+.home{position:absolute;left:50%;bottom:9px;width:136px;height:5px;margin-left:-68px;border-radius:3px;background:#fff}
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div><div class="blob c"></div>
+<div class="bar"><span>9:41</span><span>●●● 87%</span></div>
+<div class="cover"></div>
+<div class="glass">
+  <h1>Late Train to the Coast (Extended Night Version)</h1><p class="by">Noor &amp; the Night Ferries</p>
+  <div class="track"><i></i><b></b></div><div class="time"><span>1:47</span><span>−2:58</span></div>
+  <div class="ctl"><svg width="30" height="30" viewBox="0 0 24 24" fill="#fff"><path d="M6 5h2.5v14H6zM20 5v14L9.5 12z"/></svg><div class="play"><svg width="30" height="30" viewBox="0 0 24 24" fill="#1a0b2e"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></div><svg width="30" height="30" viewBox="0 0 24 24" fill="#fff"><path d="M15.500 5H18v14h-2.500zM4 5v14l10.500-7z"/></svg></div>
+</div>
+<div class="home"></div>
+</body>
+</html>

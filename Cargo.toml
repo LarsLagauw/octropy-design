@@ -1,0 +1,51 @@
+[package]
+name = "design"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+description = "A design canvas that runs on your own computer"
+
+[dependencies]
+crc32fast = "1"
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
+hayro-svg = "0.10"
+html5ever = "0.40"
+kurbo = "0.13"
+loro = "1.21"
+lopdf = { version = "0.48", default-features = false }
+markup5ever_rcdom = "0.40"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.38"
+ttf-parser = "0.25"
+wry = { version = "0.58", features = ["linux-body"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+muda = { version = "0.22", default-features = false }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSDictionary", "NSGeometry", "NSString", "NSValue"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+cairo-rs = { version = "0.22", features = ["png"] }
+webkit2gtk = "3"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
+exclude = ["spikes", "reference"]

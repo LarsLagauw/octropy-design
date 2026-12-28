@@ -1,0 +1,92 @@
+[
+ {
+  "id": "01-landing",
+  "title": "Tidewater, landing page",
+  "file": "01-landing.html",
+  "x": 0,
+  "y": 0,
+  "w": 1280,
+  "h": 1400
+ },
+ {
+  "id": "02-dashboard",
+  "title": "Sales dashboard",
+  "file": "02-dashboard.html",
+  "x": 1380,
+  "y": 0,
+  "w": 1440,
+  "h": 900
+ },
+ {
+  "id": "03-mobile",
+  "title": "Music, now playing",
+  "file": "03-mobile.html",
+  "x": 2920,
+  "y": 0,
+  "w": 390,
+  "h": 844
+ },
+ {
+  "id": "04-article",
+  "title": "Article with many scripts",
+  "file": "04-article.html",
+  "x": 3900,
+  "y": 0,
+  "w": 760,
+  "h": 1300
+ },
+ {
+  "id": "05-poster",
+  "title": "Festival poster",
+  "file": "05-poster.html",
+  "x": 0,
+  "y": 1660,
+  "w": 900,
+  "h": 1200
+ },
+ {
+  "id": "06-form",
+  "title": "Checkout form",
+  "file": "06-form.html",
+  "x": 1000,
+  "y": 1860,
+  "w": 640,
+  "h": 1040
+ },
+ {
+  "id": "07-photos",
+  "title": "Photo wall",
+  "file": "07-photos.html",
+  "x": 1740,
+  "y": 1860,
+  "w": 1000,
+  "h": 740
+ },
+ {
+  "id": "08-system",
+  "title": "Design system sheet",
+  "file": "08-system.html",
+  "x": 1380,
+  "y": 1000,
+  "w": 1200,
+  "h": 760
+ },
+ {
+  "id": "09-prototype",
+  "title": "Prototype with script",
+  "file": "09-prototype.html",
+  "x": 3410,
+  "y": 0,
+  "w": 390,
+  "h": 844
+ },
+ {
+  "id": "10-motion",
+  "title": "Motion",
+  "file": "10-motion.html",
+  "x": 2680,
+  "y": 1000,
+  "w": 800,
+  "h": 600
+ }
+]

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Article with many scripts</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:64px 72px;background:#fffdf8;color:#222;font:18px/1.65 Georgia,"Times New Roman",serif}
+.kicker{font:600 12px/1 -apple-system,system-ui,sans-serif;letter-spacing:.14em;text-transform:uppercase;color:#b23a48}
+h1{font-size:46px;line-height:1.1;letter-spacing:-.02em;margin:14px 0 10px;text-wrap:balance}
+.sub{font-style:italic;color:#666;margin:0 0 28px}
+p{margin:0 0 1em;hyphens:auto}
+.drop::first-letter{float:left;font-size:74px;line-height:.8;padding:8px 10px 0 0;color:#b23a48;font-weight:700}
+a{color:#b23a48;text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:3px}
+mark{background:linear-gradient(transparent 55%,#ffe08a 55%);color:inherit}
+code{font:.82em ui-monospace,Menlo,monospace;background:#f1ece0;padding:2px 6px;border-radius:5px}
+.cols{columns:2;column-gap:32px;column-rule:1px solid #e4dccb;font-size:15.5px;line-height:1.55;text-align:justify}
+blockquote{margin:28px 0;padding:4px 0 4px 24px;border-left:3px solid #b23a48;font-size:23px;line-height:1.4}
+ol{padding-left:1.4em}ol li::marker{color:#b23a48;font-weight:700}
+.langs{display:grid;grid-template-columns:auto 1fr;gap:8px 20px;font-size:17px;border-top:1px solid #e4dccb;padding-top:20px}
+.langs dt{font:12px/2.2 system-ui,sans-serif;color:#888}.langs dd{margin:0}
+.v{writing-mode:vertical-rl;float:right;height:150px;margin:0 0 8px 20px;font-size:20px;color:#b23a48}
+sup{font-size:.65em;line-height:0}del{opacity:.5}
+</style>
+</head>
+<body>
+<div class="kicker">Letters, no. 14</div>
+<h1>The quiet work of setting words in lines</h1>
+<p class="sub">Why a page is never only its text</p>
+<p class="drop">Every line you read was broken somewhere, and somebody, or something, chose the place. <mark>Good breaks go unseen.</mark> Bad ones stop you mid-thought, like a stair that is a finger too high. The rules are old; the <a href="#">machines that follow them</a> are not.<sup>1</sup></p>
+<div class="v">縦書きの日本語</div>
+<p>A designer changes <code>line-height</code> from <del>1.4</del> <strong>1.65</strong> and the whole page <em>breathes</em>. Nothing was added. An efficient office finds five difficult waffles: fi, ff, ffi, AVAWA, To, “quotes”, ’90s, 1⁄2 and 3 × 4.</p>
+<blockquote>Type is a beautiful group of letters, not a group of beautiful letters.</blockquote>
+<div class="cols"><p>In two columns the eye has less far to travel, so lines can be shorter and the space between them smaller. The price is paid in hyphens and in rivers of white that run down through justified text.</p><p>A good engine looks at the paragraph as a whole. A quick one looks at each line alone and hopes. You can tell them apart in the last line of a paragraph, and in what happens around long words such as incomprehensibilities.</p></div>
+<ol><li>Choose the measure first.</li><li>Then the size.<ol type="a"><li>For print</li><li>For screens</li></ol></li><li>Then leave it alone.</li></ol>
+<dl class="langs"><dt>Arabic</dt><dd dir="rtl" lang="ar">الكتابة الجيدة لا تُرى، بل تُقرأ في صمت ١٢٣</dd><dt>Hebrew</dt><dd dir="rtl" lang="he">שורה טובה היא שורה שלא רואים</dd><dt>Hindi</dt><dd lang="hi">अच्छी पंक्ति वही है जो दिखती नहीं</dd><dt>Thai</dt><dd lang="th">บรรทัดที่ดีคือบรรทัดที่มองไม่เห็น</dd><dt>Japanese</dt><dd lang="ja">良い行は、目に見えない。</dd><dt>Korean</dt><dd lang="ko">좋은 줄은 보이지 않는다.</dd><dt>Greek</dt><dd lang="el">Η καλή γραμμή δεν φαίνεται.</dd><dt>Emoji</dt><dd>👩🏽‍🎨 🏳️‍🌈 👨‍👩‍👧‍👦 ✍️ 🇧🇪 ❤️‍🔥</dd></dl>
+</body>
+</html>

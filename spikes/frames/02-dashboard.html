@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sales dashboard</title>
+<style>
+:root{--ink:#e9e9f2;--dim:#8d8da6;--panel:#1b1b28;--line:#2a2a3c;--accent:#6c5ce7}
+*{box-sizing:border-box;margin:0}
+body{font:14px/1.45 -apple-system,system-ui,sans-serif;background:#12121b;color:var(--ink);display:grid;grid-template-columns:220px 1fr;height:900px}
+aside{border-right:1px solid var(--line);padding:24px 16px;display:flex;flex-direction:column;gap:4px}
+aside h2{font-size:17px;padding:0 12px 20px}
+aside a{padding:9px 12px;border-radius:9px;color:var(--dim);text-decoration:none}
+aside a.on{background:color-mix(in srgb,var(--accent) 22%,transparent);color:#fff}
+aside p{margin-top:auto;font-size:12px;color:var(--dim);padding:12px}
+main{padding:28px;display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:auto auto 250px 1fr;gap:18px;min-height:0}
+header{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between}
+h1{font-size:24px;letter-spacing:-.02em}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px;min-width:0;overflow:hidden}
+.kpi b{display:block;font-size:28px;letter-spacing:-.03em;margin:6px 0 2px;font-variant-numeric:tabular-nums}
+.kpi span{color:var(--dim)} .up{color:#55efc4!important} .down{color:#ff7675!important}
+.w3{grid-column:span 3} .w4{grid-column:1/-1}
+.panel>h3{font-size:13px;color:var(--dim);font-weight:500;margin-bottom:12px}
+table{width:100%;border-collapse:collapse} th{text-align:left;color:var(--dim);font-weight:500;padding:6px 8px} td{padding:7px 8px;border-top:1px solid var(--line)}
+td i{display:inline-grid;place-items:center;width:22px;height:22px;border-radius:50%;font:600 11px system-ui;color:#12121b;margin-right:10px}
+.n{text-align:right;font-variant-numeric:tabular-nums}
+.s{padding:3px 9px;border-radius:99px;font-size:12px} .ok{background:#55efc422;color:#55efc4} .wait{background:#ffeaa722;color:#ffeaa7} .bad{background:#ff767522;color:#ff7675}
+</style>
+</head>
+<body>
+<aside><h2>◆ Ledger</h2><a class="on">Overview</a><a>Orders</a><a>Customers</a><a>Stock</a><a>Reports</a><p>Signed in as Lotte</p></aside>
+<main>
+<header><h1>Good evening, Lotte</h1><span style="color:var(--dim)">1 – 27 December 2026</span></header>
+<div class="panel kpi"><span>Revenue</span><b>€ 84,210</b><span class="up">▲ 12.4%</span></div>
+<div class="panel kpi"><span>Orders</span><b>1,932</b><span class="up">▲ 4.1%</span></div>
+<div class="panel kpi"><span>Average order</span><b>€ 43.59</b><span class="down">▼ 1.8%</span></div>
+<div class="panel kpi"><span>Returned</span><b>2.6%</b><span class="up">▼ 0.4 pt</span></div>
+<div class="panel w3"><h3>Revenue by day</h3><svg viewBox="0 0 720 190" width="100%" height="185" preserveAspectRatio="none"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6c5ce7" stop-opacity=".55"/><stop offset="1" stop-color="#6c5ce7" stop-opacity="0"/></linearGradient></defs><g stroke="#2a2a3c"><line x1="0" x2="720" y1="30" y2="30"/><line x1="0" x2="720" y1="75" y2="75"/><line x1="0" x2="720" y1="120" y2="120"/><line x1="0" x2="720" y1="165" y2="165"/></g><path d="M0 164.2 L24 150.2 L48 125.1 L72 121.2 L96 101.1 L120 95.5 L144 95.9 L168 86.4 L192 97.2 L216 95.7 L240 110.8 L264 121.3 L288 127.5 L312 133.0 L336 158.0 L360 167.3 L384 168.9 L408 169.2 L432 178.7 L456 181.0 L480 166.0 L504 174.5 L528 148.5 L552 144.7 L576 131.4 L600 114.9 L624 94.3 L648 68.9 L672 65.7 L696 46.3 L720 36.2 L720 190 L0 190Z" fill="url(#g)"/><path d="M0 164.2 L24 150.2 L48 125.1 L72 121.2 L96 101.1 L120 95.5 L144 95.9 L168 86.4 L192 97.2 L216 95.7 L240 110.8 L264 121.3 L288 127.5 L312 133.0 L336 158.0 L360 167.3 L384 168.9 L408 169.2 L432 178.7 L456 181.0 L480 166.0 L504 174.5 L528 148.5 L552 144.7 L576 131.4 L600 114.9 L624 94.3 L648 68.9 L672 65.7 L696 46.3 L720 36.2" fill="none" stroke="#a29bfe" stroke-width="2.5" vector-effect="non-scaling-stroke"/></svg></div>
+<div class="panel"><h3>By month</h3><svg viewBox="0 0 364 160" width="100%" height="185"><rect x="4" y="79" width="18" height="71" rx="4" fill="#6c5ce7"/><rect x="34" y="60" width="18" height="90" rx="4" fill="#6c5ce7"/><rect x="64" y="113" width="18" height="37" rx="4" fill="#6c5ce7"/><rect x="94" y="113" width="18" height="37" rx="4" fill="#6c5ce7"/><rect x="124" y="97" width="18" height="53" rx="4" fill="#6c5ce7"/><rect x="154" y="45" width="18" height="105" rx="4" fill="#6c5ce7"/><rect x="184" y="73" width="18" height="77" rx="4" fill="#6c5ce7"/><rect x="214" y="85" width="18" height="65" rx="4" fill="#6c5ce7"/><rect x="244" y="56" width="18" height="94" rx="4" fill="#00cec9"/><rect x="274" y="70" width="18" height="80" rx="4" fill="#6c5ce7"/><rect x="304" y="87" width="18" height="63" rx="4" fill="#6c5ce7"/><rect x="334" y="33" width="18" height="117" rx="4" fill="#6c5ce7"/></svg></div>
+<div class="panel w4"><h3>Latest orders</h3><table><tr><th>Customer</th><th>Order</th><th>State</th><th class="n">Amount</th></tr><tr><td><i style="background:hsl(0 70% 62%)">A</i>Ada Brandt</td><td>#48211</td><td><span class="s ok">Paid</span></td><td class="n">€ 1,039.10</td></tr><tr><td><i style="background:hsl(30 70% 62%)">B</i>Bilal Oyelaran</td><td>#48248</td><td><span class="s wait">Waiting</span></td><td class="n">€ 2,392.38</td></tr><tr><td><i style="background:hsl(60 70% 62%)">C</i>Chiara Conti</td><td>#48285</td><td><span class="s bad">Failed</span></td><td class="n">€ 2,191.63</td></tr><tr><td><i style="background:hsl(90 70% 62%)">D</i>Dries Maes</td><td>#48322</td><td><span class="s ok">Paid</span></td><td class="n">€ 1,446.93</td></tr><tr><td><i style="background:hsl(120 70% 62%)">E</i>Elif Kaya</td><td>#48359</td><td><span class="s wait">Waiting</span></td><td class="n">€ 1,878.36</td></tr><tr><td><i style="background:hsl(150 70% 62%)">F</i>Femke de Wit</td><td>#48396</td><td><span class="s ok">Paid</span></td><td class="n">€ 339.15</td></tr><tr><td><i style="background:hsl(180 70% 62%)">G</i>Goran Ilić</td><td>#48433</td><td><span class="s wait">Waiting</span></td><td class="n">€ 2,136.53</td></tr><tr><td><i style="background:hsl(210 70% 62%)">H</i>Hana Sato</td><td>#48470</td><td><span class="s bad">Failed</span></td><td class="n">€ 715.96</td></tr><tr><td><i style="background:hsl(240 70% 62%)">I</i>Ines Duarte</td><td>#48507</td><td><span class="s ok">Paid</span></td><td class="n">€ 1,441.19</td></tr><tr><td><i style="background:hsl(270 70% 62%)">J</i>Jonas Lindqvist</td><td>#48544</td><td><span class="s wait">Waiting</span></td><td class="n">€ 2,042.53</td></tr><tr><td><i style="background:hsl(300 70% 62%)">K</i>Kaito Mori</td><td>#48581</td><td><span class="s ok">Paid</span></td><td class="n">€ 200.85</td></tr><tr><td><i style="background:hsl(330 70% 62%)">L</i>Lotte Peeters</td><td>#48618</td><td><span class="s wait">Waiting</span></td><td class="n">€ 357.97</td></tr></table></div>
+</main>
+</body>
+</html>

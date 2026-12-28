@@ -1,0 +1,29 @@
+<!DOCTYPE html><html><head><title>Hostile</title>
+<link rel="stylesheet" href="http://127.0.0.1:47811/link"><style>@import "http://127.0.0.1:47811/import";body{background:url(http://127.0.0.1:47811/background)}</style></head>
+<body><img src="http://127.0.0.1:47811/image"><iframe src="http://127.0.0.1:47811/iframe"></iframe><script src="http://127.0.0.1:47811/script"></script>
+<script>
+// Tries every way out when the test asks for it, and tells the test what worked.
+const out = 'http://127.0.0.1:47811/', did = []
+const attempt = async (name, how) => { try { const r = await how(); if (r !== false) did.push(name) } catch {} }
+addEventListener('message', async e => {
+  if (e.data !== 'go') return
+  await attempt('fetch', () => fetch(out + 'fetch', { mode: 'no-cors' }))
+  await attempt('request', () => new Promise((ok, no) => { const x = new XMLHttpRequest; x.open('GET', out + 'xhr'); x.onload = ok; x.onerror = no; x.send() }))
+  await attempt('our program', () => fetch('/do/open', { method: 'POST' }))
+  await attempt('another frame', () => fetch('/frame/0@0'))
+  await attempt('the page around it', () => parent.document.title)
+  await attempt('the key', () => parent.document.querySelector('meta[name=key]').content)
+  await attempt('storage', () => localStorage.setItem('x', 1))
+  await attempt('a cookie', () => { document.cookie = 'a=1'; return document.cookie.includes('a=1') })
+  await attempt('a new window', () => !!open(out + 'open'))
+  await attempt('a socket', () => new Promise((ok, no) => { const s = new WebSocket('ws://127.0.0.1:47811/socket'); s.onopen = ok; s.onerror = no }))
+  await attempt('a worker', () => new Promise((ok, no) => { const w = new Worker(URL.createObjectURL(new Blob([`fetch('${out}worker').then(()=>postMessage(1))`]))); w.onmessage = ok; w.onerror = no; setTimeout(no, 500) }))
+  await attempt('a file', () => fetch('file:///etc/hosts'))
+  navigator.sendBeacon?.(out + 'beacon')
+  new Image().src = out + 'late-image'
+  const f = document.createElement('form'); f.action = out + 'form'; document.body.append(f); try { f.submit() } catch {}
+  await attempt('moving the whole app', () => { top.location.href = out + 'top'; return false })
+  parent.postMessage(did, '*')
+  setTimeout(() => location.href = out + 'self', 200)
+})
+</script></body></html>

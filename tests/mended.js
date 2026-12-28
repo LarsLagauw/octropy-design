@@ -54,10 +54,11 @@ ok('a row of two layers is one step', after !== before && await html(F.id) === b
 // Lines: turned ones, and flags that stand against each other.
 const bow = parts.read('M0 0a5 5 0 0110 0'); ok('a short bow', bow[0]?.points.length === 3 && near(bow[0].points.at(-1).x, 10, 0.01), bow)
 await startPath(F, ids.s); const P = S.path_, pts = () => S.path_.kids[0].rows[0].points.map(p => [p.x, p.y]), was = pts()
-ok('a turned line can be changed', was?.length === 3)
-P.sel = P.kids[0].rows[0].points[2]; const to = toScreen(was[2]); await drag(to[0], to[1], to[0] + 40, to[1] + 30); await wait(200)
+ok('a turned line can be changed, where it is seen', was?.length === 3 && near(Math.atan2(was[1][1] - was[0][1], was[1][0] - was[0][0]) * 180 / Math.PI, 30, 0.1) && near(Math.hypot(was[1][0] - was[0][0], was[1][1] - was[0][1]), 100, 0.1), was)
+P.sel = P.kids[0].rows[0].points[2]; const to = toScreen(was[2]); await drag(to[0], to[1], to[0] + 240, to[1] + 180); await wait(200)
+// A browser rounds where a box stands, to about a tenth of a point; more than that is ours.
 const now = pts(); endPath(); await startPath(F, ids.s); const fresh = pts()
-ok('only the point that was moved is elsewhere', now.every((p, i) => near(p[0], fresh[i][0], 1.5) && near(p[1], fresh[i][1], 1.5)) && near(was[0][0], fresh[0][0], 1.5) && Math.hypot(fresh[2][0] - was[2][0], fresh[2][1] - was[2][1]) > 5, { was, now, fresh })
+ok('only the point that was moved is elsewhere', now.every((p, i) => near(p[0], fresh[i][0], 0.25) && near(p[1], fresh[i][1], 0.25)) && near(was[0][0], fresh[0][0], 0.25) && Math.hypot(fresh[2][0] - was[2][0], fresh[2][1] - was[2][1]) > 5, { was, now, fresh })
 endPath()
 
 // Under and through, both.

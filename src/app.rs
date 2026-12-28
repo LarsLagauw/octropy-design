@@ -23,6 +23,7 @@ use std::{
 };
 use wry::http::{Request, Response};
 
+/// What people read, and the name of our folders. "Octropy" alone is the program that connects friends.
 pub const NAME: &str = "Octropy Design";
 /// Our own pages. The system decides how such an address is written.
 pub const HOME: &str = if cfg!(windows) { "http://design.localhost/" } else { "design://localhost/" };
@@ -56,6 +57,10 @@ pub enum Do {
     /// What the menu bar of the Mac has in it.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Menus(Value),
+    /// The look somebody chose ("light", "dark" or "system"), and whether that is dark now: for the bar of the window.
+    Theme(String, bool),
+    /// What the bar at the top of the page asks of its window: "drag", "zoom", "small", or the edge that is pulled ("n", "se", …).
+    Window(String),
     /// The window comes to the front: somebody opened the app again.
     Front,
     /// A message for the page.
@@ -588,6 +593,14 @@ impl App {
                 })?
             }
             "online" => self.with(c, |canvas| canvas.allow(ask["on"] == true))?.into(),
+            "theme" => {
+                (self.tell)(Do::Theme(ask["look"].as_str().unwrap_or_default().into(), ask["dark"] == true));
+                Value::Null
+            }
+            "window" => {
+                (self.tell)(Do::Window(ask["what"].as_str().unwrap_or_default().into()));
+                Value::Null
+            }
             "menus" => {
                 (self.tell)(Do::Menus(ask));
                 Value::Null

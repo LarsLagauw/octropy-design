@@ -1,8 +1,8 @@
 // What every part of the page shares: the state, speaking with Rust, and small helpers.
 import { icons } from './icons.js'
 
-export const MIN = 0.08, MAX = 16, RULER = 20
-export const mac = /Mac/.test(navigator.platform)
+export const MIN = 0.08, MAX = 16, RULER = 20, TOP = 40
+export const mac = /Mac/.test(navigator.platform), windows = /Win/.test(navigator.platform)
 export const $ = id => document.getElementById(id)
 export const clamp = (v, low, high) => Math.min(high, Math.max(low, v))
 export const round = (v, to = 100) => Math.round(v * to) / to

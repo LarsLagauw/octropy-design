@@ -1,7 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <defs><linearGradient id="a" x2="0" y2="1"><stop stop-color="#2b2f3a"/><stop offset="1" stop-color="#14161c"/></linearGradient><linearGradient id="b" x2="1" y2="1"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#d5dcee"/></linearGradient></defs>
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#a)"/>
-  <rect x="280" y="280" width="464" height="464" fill="none" stroke="#3d8bff" stroke-width="14"/>
-  <circle cx="512" cy="512" r="177" fill="none" stroke="url(#b)" stroke-width="96"/>
-  <g fill="#fff" stroke="#3d8bff" stroke-width="14"><path d="M248 248h64v64h-64zM712 248h64v64h-64zM712 712h64v64h-64zM248 712h64v64h-64z"/></g>
+  <defs><linearGradient id="day" x2="0" y2="1"><stop offset=".3" stop-color="#1a62ff"/><stop offset=".5" stop-color="#2685ff"/><stop offset=".66" stop-color="#4d94ff"/><stop offset=".84" stop-color="#96bfff"/><stop offset="1" stop-color="#d9e8ff"/></linearGradient>
+  <radialGradient id="dome" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(512 -330) scale(980 800)"><stop offset=".56" stop-color="#020d2e"/><stop offset=".76" stop-color="#071a4c"/><stop offset=".88" stop-color="#0f3fbd"/><stop offset=".95" stop-color="#175ff5" stop-opacity=".8"/><stop offset="1" stop-color="#1a66ff" stop-opacity="0"/></radialGradient>
+  <linearGradient id="l" x1=".9" x2=".25" y2="1"><stop stop-color="#cfe6ff"/><stop offset=".55" stop-color="#9ccbff"/><stop offset="1" stop-color="#8abaff"/></linearGradient><linearGradient id="m" x2="0" y2="1"><stop offset=".3" stop-color="#fff"/><stop offset="1" stop-color="#f0f7ff"/></linearGradient><linearGradient id="r" x1=".1" x2=".8" y2="1"><stop stop-color="#f4faff"/><stop offset=".6" stop-color="#d3e9ff"/><stop offset="1" stop-color="#b4d6ff"/></linearGradient>
+  <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath><clipPath id="body"><path d="M538.1 272.2L774 690C730 668 664 672 633 718Q619 738 605 718C584 688 551 674 512 674C473 674 440 688 419 718Q405 738 391 718C360 672 294 668 250 690L485.9 272.2A30 30 0 0 1 538.1 272.2ZM518 297.6L562 376Q512 402 462 376L506 297.6Q512 288 518 297.6Z" clip-rule="evenodd"/></clipPath>
+  <filter id="soft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="30"/></filter></defs>
+  <g clip-path="url(#tile)"><path d="M100 100h824v824H100z" fill="url(#day)"/><path d="M100 100h824v824H100z" fill="url(#dome)"/>
+    <path d="M538.1 272.2L774 690C730 668 664 672 633 718Q619 738 605 718C584 688 551 674 512 674C473 674 440 688 419 718Q405 738 391 718C360 672 294 668 250 690L485.9 272.2A30 30 0 0 1 538.1 272.2Z" fill="#0a3fd0" opacity=".55" filter="url(#soft)" transform="translate(512 541) scale(1.09) translate(-512 -505)"/></g>
+  <g clip-path="url(#body)" transform="translate(512 505) scale(1.09) translate(-512 -505)"><path d="M512 200V760H200Z" fill="url(#l)"/><path d="M512 200V760H824Z" fill="url(#r)"/><path d="M512 200L619 760H405Z" fill="url(#m)"/></g>
 </svg>

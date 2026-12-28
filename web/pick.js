@@ -60,6 +60,7 @@ export const pickedBounds = () => { const quads = S.picked.map(quadOf).filter(Bo
 
 const svg = $('marks'), badge = $('badge')
 const poly = (quad, cls = '') => `<polygon class="${cls}" points="${quad.map(c => toScreen(c).map(v => round(v, 10)).join()).join(' ')}"/>`
+// The canvas is blue as well: a line that shows what is selected has light round it.
 export function draw() {
   const out = marks.more.map(f => f()), hover = marks.hover
   if (hover && !S.picked.some(p => same(p, hover))) { const quad = hover.quad?.map(c => outof(hover.f, c)) ?? quadOf(hover); if (quad) out.push(poly(quad, 'hover')) }

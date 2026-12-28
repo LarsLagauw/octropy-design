@@ -38,8 +38,8 @@ await pick([]); await key('n'); await drawn(); b = view(); const [rx, , rw] = pa
 ok('n goes to the first frame', near(b.x + 640 * b.z, rx + rw / 2, 1), b)
 await key('n'); await drawn(); b = view(); ok('and to the next in the row', near(b.x + (1380 + 720) * b.z, rx + rw / 2, 1), b)
 a = view(); await key('End'); await drawn(); b = view(); ok('end goes on without zooming', b.z === a.z && b.x !== a.x, [a, b])
-await key('r', { shiftKey: true }); ok('rulers', !$('rulers').hidden && $('across').width > 1000 && getComputedStyle($('bar')).left === '34px')
-const seen = id => getComputedStyle($(id)).display !== 'none'
+await key('r', { shiftKey: true }); ok('rulers', !$('rulers').hidden && $('across').width > 1000 && getComputedStyle($('row')).left === '34px' && $('down').getBoundingClientRect().top === 60)
+const seen = id => $(id).getClientRects().length > 0
 await key('.', mod); ok('the interface goes away', !seen('bar') && !seen('zoom') && !seen('left') && !seen('rulers'))
 await key('.', mod); await key('r', { shiftKey: true }); ok('and comes back', seen('bar') && $('rulers').hidden)
 $('percent').click(); await wait(50)
@@ -49,3 +49,35 @@ await wait(400); ok('the view is remembered', near(parts.kept.get(`view ${S.path
 dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true, ...mod })); await wait(80)
 const find = document.querySelector('.palette input'); find.value = 'zoom 200'; find.dispatchEvent(new Event('input')); find.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await wait(80)
 ok('a command by its name', near(view().z, 2, 0.001) && !document.querySelector('.palette'), view())
+$('search').click(); const seek = await until(() => document.querySelector('.palette input')); seek.value = 'checkout'; seek.dispatchEvent(new Event('input')); seek.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+ok('the search at the top finds a frame', await until(() => S.picked[0]?.f.name === 'Checkout form' && !S.picked[0].id), S.picked[0]?.f.name)
+ok('what is selected stands on the right', await until(() => $('right').textContent.includes('Fit to content')))
+await pick([]); ok('and otherwise the agents', await until(() => /No agents yet/.test($('right').textContent)), $('right').textContent.slice(0, 60))
+$('right').querySelector('[aria-label=Rules]').click(); await until(() => /What agents have to keep to/.test($('right').textContent)); $('right').querySelector('[aria-label="Hide this panel"]').click()
+ok('a closed panel leaves its buttons', await until(() => $('right').hidden && !$('rail').hidden && $('rail').querySelectorAll('button').length === 4)); $('rail').querySelector('[aria-label=Agents]').click(); await until(() => !$('right').hidden && $('rail').hidden)
+const words = $('left').querySelector('.search input'), listed = () => [...$('left').querySelectorAll('.tree .row .name')].map(n => n.textContent); words.value = 'poster'; words.dispatchEvent(new Event('input'))
+ok('looking for a layer', await until(() => listed().includes('Festival poster') && !listed().includes('Checkout form')), listed()); words.value = ''; words.dispatchEvent(new Event('input')); await until(() => listed().length >= 10)
+// Every window that opens over the canvas stands in it whole, and none has to be scrolled sideways.
+for (const name of ['shortcuts', 'settings', 'export', 'share']) {
+  await run(name); const d = await until(() => document.querySelector('dialog[open]')), b = d.getBoundingClientRect()
+  ok(`the window of ${name}`, b.width > 300 && b.height > 90 && b.top >= 0 && b.bottom <= innerHeight && d.scrollWidth <= d.clientWidth, [b.width, b.height, d.scrollWidth])
+  d.close(); await wait(30)
+}
+// Between the panels there is always room for the tools and the zoom, however wide the panels are.
+await pick({ f: S.frames[0], id: null }); await until(() => !$('right').hidden)
+for (const wide of [264, 380, 470].map(w => Math.min(w, (innerWidth - 440) / 2 | 0) + 'px')) {
+  for (const side of ['--left', '--right']) document.body.style.setProperty(side, wide)
+  await wait(30); const [l, r, t, z] = ['left', 'right', 'tools', 'zoom'].map(i => $(i).getBoundingClientRect())
+  ok(`tools and zoom between panels of ${wide}`, t.left >= l.right && t.right <= r.left && z.right <= r.left && (z.left >= t.right || z.bottom <= t.top), [l.right, t.left, t.right, z.left, z.bottom, t.top, r.left])
+}
+parts.tell('options')
+// Everything is white, whatever the computer is set to; frame names can be read on that and on any colour of a page.
+const white = 'rgb(255, 255, 255)', paper = e => getComputedStyle(e).backgroundColor, tone = () => getComputedStyle(S.frames[0].label).color
+ok('the canvas, the list and the panels are white', [document.body, $('home'), $('left'), $('right'), $('tools')].every(e => paper(e) === white && getComputedStyle(e).backgroundImage === 'none') && tone() !== white, [paper(document.body), tone()])
+const night = () => getComputedStyle(document.body).backgroundColor
+$('top').querySelector('[aria-label="Dark or light"]').click(); await wait(100); ok('one press and it is dark, the bar at the top too', night() === 'rgb(14, 14, 14)' && paper($('top')) === night() && tone() !== white, [night(), paper($('top'))])
+$('top').querySelector('[aria-label="Dark or light"]').click(); await wait(100); ok('and another and it is white', night() === white && paper($('top')) === white, night())
+ok('a frame has an edge of one pixel at every zoom', [0.5, 1, 4].every(z => { parts.look({ ...parts.cam, z }, true); const f = S.frames.find(f => f.el.isConnected); return !f || near(parseFloat(f.el.style.getPropertyValue('--hair')) * z, 1, 1) }))
+for (const [colour, dark] of [['#f4f4f2', true], ['#101014', false]]) { await edit(['set', S.page.id, { color: colour }]); await wait(30); ok(`and on ${colour}`, (tone() !== 'rgb(255, 255, 255)') === dark, tone()) }
+await pick([]); parts.tell('set mode', 'proto'); await until(() => /Background/.test($('right').textContent) && $('right').querySelector('[aria-label=Remove]')); $('right').querySelector('[aria-label=Remove]').click()
+ok('without a colour the page is white again', await until(() => $('right').querySelector('.field.colour input')?.value.toUpperCase().includes('FFFFFF') && !$('stage').style.background && !S.page.color), [$('right').textContent, $('right').querySelector('.field.colour input')?.value])

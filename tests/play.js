@@ -25,6 +25,7 @@ const veil = p.contentDocument.querySelector('.veil'), box = veil.querySelector(
 ok('in the middle below, with dark behind it', veil.classList.contains('dark') && near(box.bottom, p.contentDocument.querySelector('.shown').getBoundingClientRect().bottom, 2), [box.bottom])
 veil.click(); ok('a click beside it closes it', P().over === 0)
 await P().back(); ok('back', P().now.name === 'A' && P().past === 0)
+await until(() => p.contentDocument.querySelectorAll('.shown').length === 1) // The one before has gone.
 P().set({ size: 'fit' }); const s = p.contentDocument.querySelector('.shown').getBoundingClientRect(); ok('fit', s.height <= innerHeight && s.height > innerHeight - 40, s.height)
 P().step(1); ok('next frame', await until(() => P().now.name === 'B', 3000))
 p.remove()

@@ -35,12 +35,16 @@
   // middle of the box, and the transforms of the element and everything around it say how its sides lie.
   function corners(el) {
     const r = el.getBoundingClientRect(), x = r.x + r.width / 2 - B, y = r.y + r.height / 2 - B
-    let m = new DOMMatrix, w = el.offsetWidth / 2, h = el.offsetHeight / 2
-    if (el.ownerSVGElement) {
-      const b = el.getBBox(); m = el.getScreenCTM(); w = b.width / 2; h = b.height / 2
-    } else if (el.localName === 'svg' || w === undefined || isNaN(w)) { w = r.width / 2; h = r.height / 2 }
-    else m = turned(el)
+    let m, w, h
+    if (el.ownerSVGElement) { const b = el.getBBox(); m = el.getScreenCTM(); w = b.width / 2; h = b.height / 2 }
+    else { m = turned(el); [w, h] = size(el).map(v => v / 2) }
     return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([a, b]) => [x + m.a * a + m.c * b, y + m.b * a + m.d * b])
+  }
+  // How large it is before it is turned. A drawing (svg) has no offsetWidth; there the style says it.
+  function size(el) {
+    if (el.offsetWidth !== undefined) return [el.offsetWidth, el.offsetHeight]
+    const s = styleOf(el), r = el.getBoundingClientRect(), more = (...names) => s.boxSizing === 'border-box' ? 0 : names.reduce((n, k) => n + parseFloat(s[k]), 0)
+    return el.ownerSVGElement || isNaN(parseFloat(s.width)) ? [r.width, r.height] : [parseFloat(s.width) + more('paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'), parseFloat(s.height) + more('paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth')]
   }
   function turned(el) {
     let m = new DOMMatrix
@@ -60,7 +64,7 @@
   function info(el) {
     const s = styleOf(el), p = el.parentElement, ps = p && styleOf(p), drawn = el.getAttribute('data-o-draw')
     return {
-      id: el.dataset.o, tag: el.localName, quad: corners(el), rect: rect(el), w: el.offsetWidth ?? rect(el)[2], h: el.offsetHeight ?? rect(el)[3],
+      id: el.dataset.o, tag: el.localName, quad: corners(el), rect: rect(el), w: size(el)[0], h: size(el)[1],
       turn: parseFloat(s.rotate) || 0, placed: placed(s), left: parseFloat(s.left) || 0, top: parseFloat(s.top) || 0,
       inline: s.display === 'inline' && !/^(img|svg|video|canvas)$/.test(el.localName), svg: !!el.ownerSVGElement, draw: drawn,
       extra: s.boxSizing === 'border-box' ? [0, 0] : [['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'], ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth']].map(all => all.reduce((n, k) => n + parseFloat(s[k]), 0)),

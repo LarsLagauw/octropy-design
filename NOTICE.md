@@ -13,13 +13,14 @@ Other people's work that comes along keeps its own licence, and is listed here w
 
 - Inter, the Latin variable font from `@fontsource-variable/inter` (https://github.com/rsms/inter), SIL Open Font License 1.1,
   in the interface (`web/fonts/inter.woff2`) and inside the test frame `spikes/frames/01-landing.html`. Licence text: `licenses/Inter-OFL.txt`
-- Geist Mono, the Latin variable font from `@fontsource-variable/geist-mono` (https://github.com/vercel/geist-font), SIL Open Font
-  License 1.1, in the interface (`web/fonts/geist-mono.woff2`). Licence text: `licenses/GeistMono-OFL.txt`
+- Geist Mono, the Latin variable font (https://github.com/vercel/geist-font; from `@fontsource-variable/geist-mono`), SIL Open
+  Font License 1.1, in the interface (`web/fonts/geist-mono.woff2`). Licence text: `licenses/GeistMono-OFL.txt`
 - Icons from Lucide (https://lucide.dev), ISC licence: those of the interface in `web/icons.js`, and all of them for use in designs in
   `web/icons.bin` (made by `tools/all-icons.mjs`). Licence text: `licenses/Lucide.txt`
 - 337 Rust crates, used as they are. The list with every licence and its text: `licenses/crates.txt` (made by `tools/licences.py`, which stops
   when one has a licence that may not go into an AGPL-3.0 program). The largest: Loro (MIT) for the tree and coming together, wry and tao (MIT or
   Apache-2.0) for the window and the system's webview, html5ever (MIT or Apache-2.0) for reading HTML, hayro (MIT or Apache-2.0) and lopdf (MIT) for PDF.
+- The icon `apps/icon.svg` is drawn by us.
 - The example canvas `apps/Example.design` and the test frames are our own; the example has Inter in it.
 - Ready Google fonts are not in the app. They are fetched from Google, one by one, when somebody chooses one; their licences are at fonts.google.com.
 - **Octropy** (https://octropy.net) is a separate program, closed source, that is not part of this one: no code of it is in Design or in this source.

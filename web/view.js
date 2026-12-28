@@ -1,5 +1,5 @@
 // Looking around: the camera, the frames in view, the rulers. What it remembers by itself is only how you looked.
-import { $, MAX, MIN, RULER, S, ask, button, clamp, el, kept, on, tell } from './base.js'
+import { $, MAX, MIN, RULER, S, TOP, ask, button, clamp, el, kept, on, tell } from './base.js'
 
 const [stage, world, names, pixels] = ['stage', 'world', 'names', 'pixels'].map($)
 export let cam = { x: 0, y: 0, z: 1 } // a point of the canvas stands on the screen at: point * z + (x, y)
@@ -75,6 +75,7 @@ export function place(f) {
     width: w + 'px', height: h + 'px', left: (f.x - b) * z + 'px', top: (f.y - b) * z + 'px',
     transform: f.r ? `translate(${w / 2 * z}px,${h / 2 * z}px) rotate(${f.r}deg) scale(${z}) translate(${-w / 2}px,${-h / 2}px)` : `scale(${z})`,
   })
+  f.el.style.setProperty('--hair', 1 / z + 'px') // A white frame on a white page still has an edge.
   title(f)
 }
 function title(f) {
@@ -151,10 +152,10 @@ export const remember = () => S.page && kept.set(`view ${S.path} ${S.page.id}`, 
 /** The part of the window that no panel or ruler covers. */
 export function room() {
   const r = S.options.rulers ? RULER : 0
-  if (document.body.classList.contains('bare')) return [0, 0, stage.clientWidth, stage.clientHeight]
+  if (document.body.classList.contains('bare')) return [0, TOP, stage.clientWidth, stage.clientHeight - TOP]
   const wide = id => { const p = $(id); return p && !p.hidden && p.childElementCount ? p.offsetWidth + 14 : 0 }
-  const l = r + wide('left') + 52, right = wide('right')
-  return stage.clientWidth - l - right < 200 ? [r, r + 50, stage.clientWidth - r, stage.clientHeight - r - 50] : [l, r + 50, stage.clientWidth - l - right, stage.clientHeight - r - 50]
+  const l = r + wide('left') + 52, t = r + TOP + 48, right = wide('right')
+  return stage.clientWidth - l - right < 200 ? [r, t, stage.clientWidth - r, stage.clientHeight - t] : [l, t, stage.clientWidth - l - right, stage.clientHeight - t]
 }
 export function zoomAt(x, y, z) {
   z = clamp(z, MIN, MAX)
@@ -189,6 +190,13 @@ export function inOrder(all = S.frames) {
 
 /* ---- pages and frames as Rust says they are ---- */
 
+// White, or the colour somebody gave the page.
+function wear(colour) {
+  stage.style.background = colour ?? ''
+  const [r, g, b] = getComputedStyle(stage).backgroundColor.match(/[\d.]+/g)
+  names.className = !colour ? '' : r * .3 + g * .6 + b * .1 > 140 ? 'ink' : 'pale'
+}
+
 function dressFrame(f, i) {
   f.x ??= 0; f.y ??= 0; f.w ??= 100; f.h ??= 100
   if (!f.el) {
@@ -219,7 +227,7 @@ export function show_(outline) {
   for (const f of old.values()) { f.el.remove(); f.label.remove() }
   S.frames.forEach(dressFrame)
   if (grid) S.frames.forEach(place)
-  stage.style.background = page.color ?? ''
+  wear(page.color)
   if (S.picked.some(p => old.has(p.f.id))) { S.picked = S.picked.filter(p => !old.has(p.f.id)); tell('picked') }
   drawn.z = 0
   redraw()
@@ -239,7 +247,7 @@ function turn(page) {
   S.picked = []
   S.frames = page.frames
   S.frames.forEach(dressFrame)
-  stage.style.background = page.color ?? ''
+  wear(page.color)
   tell('page') // The panels first: they say how much room there is.
   const was = kept.get(`view ${S.path} ${page.id}`)
   was ? look(was, true) : fit(1.25)
@@ -272,7 +280,7 @@ export function rulers() {
     if (el.width !== w) el.width = w
     if (el.height !== h) el.height = h
     const c = el.getContext('2d'), long = flat ? w : h, thick = flat ? h : w, hair = Math.max(1, Math.round(dpr))
-    const from = (RULER - (flat ? cam.x : cam.y)) / cam.z, to = from + long / dpr / cam.z
+    const from = (flat ? RULER - cam.x : RULER + TOP - cam.y) / cam.z, to = from + long / dpr / cam.z
     const mark = (v, size) => { const p = Math.round((v - from) * cam.z * dpr), l = Math.round(size * dpr); flat ? c.fillRect(p, thick - l, hair, l) : c.fillRect(thick - l, p, l, hair) }
     c.fillStyle = tint('--surface'); c.fillRect(0, 0, w, h)
     c.fillStyle = tint('--ink-faint')
@@ -292,6 +300,5 @@ export function rulers() {
 const probe = document.createElement('i'), tints = {}
 export const tint = name => tints[name] ??= (probe.style.color = `var(${name})`, document.body.append(probe), getComputedStyle(probe).color)
 export const themed = () => { for (const n in tints) delete tints[n]; drawn.z = 0; redraw() }
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', themed)
 addEventListener('resize', () => S.page && redraw())
 addEventListener('pagehide', remember)

@@ -36,9 +36,9 @@ on('share', () => {
   ask('wake', {}).then(p => tell('people', p))
 })
 function inside() {
-  const say_ = { missing: ['Octropy is not on this computer yet', 'Working together goes straight from computer to computer, through a small program called Octropy. Install it, and this goes on by itself. Nothing passes through a server.'], brought: ['Work together, straight from computer to computer', 'That goes through Octropy, a small program that came with Octropy Design. It is put on this computer once, shared with other apps that use it, and removes itself with the last of them. It runs in the background and also passes on a little for others, sealed, so nobody can read it. Everything else in Octropy Design works without it.'], off: ['Starting Octropy…', ''], starting: ['Starting Octropy…', ''], old: ['Octropy is too old', 'Update it, and this goes on by itself.'] }[P.octropy]
+  const say_ = { missing: ['Working together is not on this computer yet', 'It goes straight from computer to computer, through a small program that runs beside this one. The installers on octropy.net/design bring it along.'], brought: ['Work together, straight from computer to computer', 'A small program called Octropy does that; it came with Octropy Design. It is put on this computer once, shared with other apps that use it, and removes itself with the last of them. It runs in the background and also passes on a little for others, sealed, so nobody can read it. Everything else works without it.'], off: ['Starting…', ''], starting: ['Starting…', ''], old: ['The program for working together is too old', 'Update it, and this goes on by itself.'] }[P.octropy]
   if (say_) return [P.problem && el('p.note.bad', {}, P.problem), el('p', {}, el('b', {}, say_[0])), el('p.note', {}, say_[1]),
-    P.octropy === 'brought' && button('Set up Octropy', 'Set up Octropy', () => ask('wake', { setUp: true }).then(p => tell('people', p)), { cls: 'main' })].filter(Boolean)
+    P.octropy === 'brought' && button('Set it up', 'Set it up', () => ask('wake', { setUp: true }).then(p => tell('people', p)), { cls: 'main' })].filter(Boolean)
   if (!P.me) return [el('p.note', {}, 'Making your code…')]
   const now = mine(), code = el('input', { placeholder: 'Their code, DESIGN1-…', spellcheck: false, ariaLabel: 'Their code', onkeydown: e => { e.stopPropagation(); if (e.key === 'Enter') add() } })
   const add = async () => { const v = code.value.trim(); if (!v) return; code.value = ''; code.blur(); tell('people', await ask('add', { code: v })); setTimeout(() => P.problem && notice(P.problem, true), 400) }
@@ -63,11 +63,13 @@ function inside() {
 }
 const answer = (a, yes) => ask('answer', { id: a.id, yes }).then(p => tell('people', p))
 
-/** For the bar at the top right: who is here, and the button. */
+/** For the bars: who is here, and the button. */
 export function faces() {
+  return [...here].map(([id, h]) => face(h.n, id, { title: `${h.n}${h.p === S.page?.id ? '' : ', on ' + (S.pages.find(p => p.id === h.p)?.name ?? 'another page')} — click to follow`, className: 'face' + (S.follow === id ? ' followed' : ''), onclick: () => tell('follow', S.follow === id ? null : id) }))
+}
+export function share() {
   const wait = P.asks.length + shares.offers.length
-  return [here.size ? el('div.pill.faces', {}, ...[...here].map(([id, h]) => face(h.n, id, { title: `${h.n}${h.p === S.page?.id ? '' : ', on ' + (S.pages.find(p => p.id === h.p)?.name ?? 'another page')} — click to follow`, className: 'face' + (S.follow === id ? ' followed' : ''), onclick: () => tell('follow', S.follow === id ? null : id) }))) : null,
-    el('div.pill', {}, button(el('span', {}, icon('share'), 'Share', wait ? el('em', {}, wait) : null), 'Work together', () => tell('share')))]
+  return button(el('span', {}, icon('share'), 'Share', wait ? el('em', {}, wait) : null), 'Work together', () => tell('share'))
 }
 
 /* ---- where everybody is ---- */
@@ -126,7 +128,7 @@ async function outlines() {
   draw()
 }
 on('touched', () => here.size && outlines())
-marks.more.push(() => S.options.noPointers ? '' : theirs.map(t => { const q = t.quad.map(c => toScreen(outof(t.f, c)).map(v => round(v, 10))); return `<polygon points="${q.map(c => c.join()).join(' ')}" style="stroke:${t.colour};stroke-width:1.5"/><text x="${q[3][0]}" y="${q[3][1] + 14}" style="fill:${t.colour}">${t.name.replace(/[&<]/g, '')}</text>` }).join(''))
+marks.more.push(() => S.options.noPointers ? '' : theirs.map(t => { const q = t.quad.map(c => toScreen(outof(t.f, c)).map(v => round(v, 10))); return `<polygon points="${q.map(c => c.join()).join(' ')}" style="stroke:${t.colour};stroke-width:1.5"/><text class="name" x="${q[3][0]}" y="${q[3][1] + 14}" style="fill:${t.colour}">${t.name.replace(/[&<]/g, '')}</text>` }).join(''))
 
 /* ---- following ---- */
 

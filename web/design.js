@@ -1,6 +1,6 @@
 // The panel on the right: how the selected thing looks, its HTML, and what it does in a prototype.
-import { $, S, ask, button, edit, el, icon, notice, on, round, tell, words } from './base.js'
-import { cam, into, outof, place, talk } from './view.js'
+import { $, S, ask, button, edit, el, icon, notice, on, round, setOption, tell, words } from './base.js'
+import { cam, into, outof, place, talk, tint } from './view.js'
 import { around, draw, info, infos, layers, measure, pick, pickedBounds, wholeFrames } from './pick.js'
 import { dialog, menu, run, statusMenu, statuses, under } from './commands.js'
 import { choice, colour, css, fillStack, fromScreen, group, known, line, number, open, picker, readFills, rgba, toggle, writeFills } from './fields.js'
@@ -9,11 +9,33 @@ import { papers, sizes } from './sizes.js'
 
 const panel = $('right')
 let tab = 'design', now = null, drawing = 0
-export const sections = { layer: [], frame: [], page: [] }, extraTabs = {}
+export const sections = { layer: [], frame: [], page: [] }, sides = {}
 /** Another part adds a piece to the panel: what → an element or nothing. */
 export const addSection = (where, f) => sections[where].push(f)
-export const addTab = (name, label, fill) => { extraTabs[name] = { label, fill } }
-export const showTab = name => { tab = name; build() }
+export const showTab = name => { tab = name; stay = false; build() }
+/** What stands here when nothing is selected, or when somebody asks for it: its picture, its name, what is in it and how many that are. */
+export const addSide = (name, face, label, fill, count = () => 0) => { sides[name] = { face, label, fill, count } }
+export const showSide = name => { stay = !!S.picked.length; setOption('side', name); build(name) }
+export const rebuildSide = name => { panel.dataset.side === name ? build(name) : heads() }
+let stay = false
+const side = () => S.options.side ?? 'agents'
+const badge = (name, b) => { const n = sides[name].count(); if (n) b.append(el('em', {}, n)); return b }
+const sideTabs = () => Object.entries(sides).map(([name, s]) => { const on_ = panel.dataset.side === name; return badge(name, button(on_ ? el('span', {}, icon(s.face), s.label) : s.face, s.label, () => showSide(name), { cls: 'tab', ariaPressed: String(on_) })) })
+/** The tabs again, with their numbers; and beside a closed panel the way to open it. */
+function heads() {
+  for (const old of panel.querySelectorAll('header > .sides')) old.replaceChildren(...sideTabs())
+  $('rail').hidden = !panel.hidden || !S.page
+  if (!$('rail').hidden) $('rail').replaceChildren(...sideTabs())
+}
+function sidePanel(name, again) {
+  if (!name) { panel.hidden = true; panel.dataset.side = ''; panel.replaceChildren(); return heads() }
+  if (panel.dataset.side === name && !again && !panel.hidden) return heads()
+  const inside = el('div.inside'), top = panel.dataset.side === name ? panel.querySelector('.scrolls')?.scrollTop ?? 0 : 0
+  panel.dataset.side = name; panel.hidden = false
+  panel.replaceChildren(el('header', {}, el('div.sides'), el('i.gap'), button('close', 'Hide this panel', () => { stay = false; setOption('side', ''); build() })), inside)
+  heads()
+  Promise.resolve(sides[name].fill(inside)).then(() => { const s = inside.querySelector('.scrolls'); if (s) s.scrollTop = top })
+}
 
 const PROPS = ['position', 'left', 'top', 'width', 'height', 'min-width', 'max-width', 'min-height', 'rotate', 'scale', 'display', 'flex-direction', 'flex-wrap', 'justify-content', 'align-items', 'row-gap', 'column-gap', 'flex-grow', 'align-self', 'grid-template-columns', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'opacity', 'visibility', 'overflow', 'z-index',
   'border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius', 'background-color', 'background-image', 'background-size', 'background-position', 'background-repeat', 'border-top-width', 'border-top-color', 'border-top-style', 'fill', 'stroke', 'stroke-width', 'font-family', 'font-size', 'font-weight', 'font-style', 'color', 'text-align', 'line-height', 'letter-spacing', 'box-shadow', 'object-fit', 'filter', 'mix-blend-mode']
@@ -24,10 +46,12 @@ async function targets() {
   const loose = wholeFrames()
   return loose.length && loose.every(f => f.loose) ? (await textIds()) : []
 }
-async function build() {
-  const mine = ++drawing
+async function build(asked) {
+  const mine = ++drawing, about = S.picked.length || S.options.pagePanel || S.mode !== 'design'
   if (S.typing) return
-  if (!S.page || document.body.classList.contains('bare') || !S.picked.length && !S.options.pagePanel && S.mode === 'design') { panel.hidden = true; panel.replaceChildren(); return }
+  if (!about) stay = false
+  if (!S.page || document.body.classList.contains('bare')) return sidePanel('')
+  if (!about || stay || S.fixed) return sidePanel(side(), asked === side())
   const list = await targets(), frame = !list.length && wholeFrames()[0], loose = wholeFrames()[0]?.loose
   if (list.length) {
     const by = new Map
@@ -38,12 +62,14 @@ async function build() {
     if (now.all.some(a => !a)) return
   } else now = frame ? { frame, frames: wholeFrames(), look: (await talk(frame, 'read', { ids: ['body'], props: PROPS }))?.[0] } : null
   if (mine !== drawing) return
-  const parts = tab === 'html' ? [await html()] : extraTabs[tab] && (list.length || frame) ? [await extraTabs[tab].fill(now)].flat() : list.length ? await layer() : frame ? await framePanel() : await pagePanel()
+  let parts
+  try { parts = tab === 'html' ? [await html()] : list.length ? await layer() : frame ? await framePanel() : await pagePanel() } catch (e) { if (mine === drawing) throw e; return } // Something else was selected meanwhile: what it was reading has gone.
   if (mine !== drawing) return
   const top = panel.querySelector('.inside')?.scrollTop ?? 0, focus = document.activeElement?.closest('#right') && document.activeElement.ariaLabel
-  const head = el('header', {}, [['design', 'Design'], ['html', 'HTML'], ...Object.entries(extraTabs).map(([k, t]) => [k, t.label])].map(([k, label]) => button(label, label, () => showTab(k), { cls: 'tab', ariaPressed: String(tab === k) })), el('i.gap'), button('close', 'Close', () => { S.options.pagePanel = false; pick([]) }))
-  panel.hidden = false
+  const head = el('header', {}, [['design', 'Design'], ['html', 'HTML']].map(([k, label]) => button(label, label, () => showTab(k), { cls: 'tab', ariaPressed: String(tab === k) })), el('i.gap'), el('div.sides'), button('close', 'Close', () => { S.options.pagePanel = false; pick([]) }))
+  panel.hidden = false; panel.dataset.side = ''
   panel.replaceChildren(head, el('div.inside.scrolls', {}, parts))
+  heads()
   panel.querySelector('.inside').scrollTop = top
   if (focus) [...panel.querySelectorAll('input')].find(i => i.ariaLabel === focus)?.focus()
 }
@@ -243,8 +269,9 @@ const sizeMenu = list => {
 /* ---- the page itself ---- */
 
 async function pagePanel() {
+  const paper = (color, done) => { $('stage').style.background = color; if (done) edit(['set', S.page.id, { color }]) }
   return [el('div.who', {}, icon('page'), el('b', {}, S.page.name)),
-    section('Background', null, line('', colour(S.page.color ?? getComputedStyle($('stage')).backgroundColor, (c, done) => { $('stage').style.background = c; if (done) edit(['set', S.page.id, { color: c }]) }, { off: S.page.color ? () => edit(['set', S.page.id, { color: null }]) : null }))),
+    section('Background', null, line('', colour(S.page.color ?? tint('--paper'), paper, S.page.color ? { off: () => edit(['set', S.page.id, { color: null }]) } : {}))),
     ...(await Promise.all(sections.page.map(s => s(now)))).flat()]
 }
 
@@ -275,7 +302,8 @@ const again = () => { clearTimeout(soon); soon = setTimeout(() => { if (panel.co
 on('picked', () => { S.options.pagePanel = false; again() })
 on('page panel', async () => { await pick([]); S.options.pagePanel = true; tab = 'design'; build() })
 on('measured', again)
-on('page', again)
+on('page', () => build()) // At once: how much room it leaves decides where the view begins.
+on('touched', c => c.outline && !S.picked.length && again())
 on('options', again)
 on('typing', again)
 on('mode', () => again())

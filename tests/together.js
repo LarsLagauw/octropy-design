@@ -4,7 +4,7 @@ try {
   await run('share')
   await until(() => T.P.octropy !== 'missing', 5000)
   // On a computer that never had an Octropy: nothing happens until somebody presses the button.
-  if (T.P.octropy === 'brought') { ok('says what Octropy does first', text().includes('runs in the background')); press('Set up Octropy') }
+  if (T.P.octropy === 'brought') { ok('says what Octropy does first', text().includes('runs in the background')); press('Set it up') }
   await until(() => T.P.me, 20000)
   await ask('rename-me', { name: me }); await until(() => T.P.me.name === me, 5000)
   await say('CODE ' + T.P.me.code)

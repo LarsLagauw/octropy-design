@@ -24,7 +24,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
-    window::WindowBuilder,
+    window::{Theme, WindowBuilder},
 };
 use wry::{BackgroundThrottlingPolicy, WebViewBuilder};
 
@@ -86,9 +86,16 @@ fn main() {
         let app = app.clone();
         move |e: muda::MenuEvent| (app.tell)(Do::Say(serde_json::json!({ "command": e.id.0 })))
     })));
-    let window = WindowBuilder::new().with_title(NAME).with_inner_size(LogicalSize::new(1440.0, 900.0))
-        .with_min_inner_size(LogicalSize::new(640.0, 400.0))
-        .with_focused(trying().is_none()).with_always_on_bottom(trying().is_some()).build(&events).expect("a window");
+    // On a screen with less room it takes the whole of it, or its foot would lie behind the bar of the system.
+    let small = events.primary_monitor().map(|m| m.size().to_logical::<f64>(m.scale_factor())).filter(|s| s.width < 1440.0 || s.height < 960.0);
+    let (w, h) = small.map_or((1440.0, 900.0), |s| (s.width * 0.8, s.height * 0.8));
+    let window = window(w, h).with_maximized(small.is_some()).with_min_inner_size(LogicalSize::new(640.0, 400.0));
+    // The page draws the bar at the top itself, in the colour of the canvas and with the search in it. On Linux it stands under that of the desktop.
+    #[cfg(target_os = "macos")]
+    let window = { use tao::platform::macos::WindowBuilderExtMacOS; window.with_fullsize_content_view(true).with_traffic_light_inset(LIGHTS) };
+    #[cfg(windows)]
+    let window = { use tao::platform::windows::WindowBuilderExtWindows; window.with_decorations(false).with_undecorated_shadow(true) };
+    let window = window.build(&events).expect("a window");
     // The Mac and Linux take it from what is installed.
     #[cfg(windows)]
     if let Some(icon) = std::env::current_exe().ok().and_then(|p| <tao::window::Icon as tao::platform::windows::IconExtWindows>::from_path(p.with_file_name("icon.ico"), None).ok()) {
@@ -99,6 +106,7 @@ fn main() {
         .with_asynchronous_custom_protocol("design".into(), move |_, request, respond| serve_with(&ours, request, respond))
         .with_navigation_handler(|url| url.starts_with(HOME) || url.starts_with("about:"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_background_color(paper(false))
         .with_accept_first_mouse(true)
         .with_focused(trying().is_none())
         .with_background_throttling(if trying().is_some() { BackgroundThrottlingPolicy::Disabled } else { BackgroundThrottlingPolicy::Suspend })
@@ -165,6 +173,27 @@ fn main() {
                 _ => player = None,
             },
             Event::UserEvent(Do::Title(name)) => window.set_title(&name),
+            Event::UserEvent(Do::Theme(look, dark)) => {
+                window.set_theme(match &*look { "system" => None, "dark" => Some(Theme::Dark), _ => Some(Theme::Light) });
+                window.set_background_color(Some(paper(dark)));
+                // Another look puts the three lights of the Mac back in the corner, when it draws; a title gives them their place again.
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    use tao::platform::macos::WindowExtMacOS;
+                    let _: () = objc2::msg_send![window.ns_window() as *mut objc2::runtime::AnyObject, displayIfNeeded];
+                    window.set_title(&window.title());
+                }
+            }
+            Event::UserEvent(Do::Window(what)) => {
+                use tao::window::ResizeDirection::*;
+                let edge = [("n", North), ("s", South), ("e", East), ("w", West), ("ne", NorthEast), ("nw", NorthWest), ("se", SouthEast), ("sw", SouthWest)].into_iter().find(|e| e.0 == what);
+                match (&*what, edge) {
+                    (_, Some((_, edge))) => drop(window.drag_resize_window(edge)),
+                    ("zoom", _) => window.set_maximized(!window.is_maximized()),
+                    ("small", _) => window.set_minimized(true),
+                    _ => drop(window.drag_window()),
+                }
+            }
             Event::UserEvent(Do::Say(what)) => drop(view.evaluate_script(&format!("heard({what})"))),
             Event::UserEvent(Do::Shoot(job)) => {
                 studio.add(*job, &app, here);
@@ -204,14 +233,33 @@ fn main() {
     });
 }
 
+/// Where the Mac draws its three lights: in the middle of the bar, which is 40 high.
+#[cfg(target_os = "macos")]
+const LIGHTS: tao::dpi::LogicalPosition<f64> = tao::dpi::LogicalPosition { x: 14.0, y: 22.0 };
+
+/// `--paper` in app.css: what a window shows before its page is there, and on the Mac the bar at the top.
+const fn paper(dark: bool) -> (u8, u8, u8, u8) {
+    if dark { (14, 14, 14, 255) } else { (255, 255, 255, 255) }
+}
+
+/// A window as all of ours are: white, its bar too.
+fn window(w: f64, h: f64) -> WindowBuilder {
+    let window = WindowBuilder::new().with_title(NAME).with_inner_size(LogicalSize::new(w, h)).with_background_color(paper(false)).with_theme(Some(Theme::Light))
+        .with_focused(trying().is_none()).with_always_on_bottom(trying().is_some());
+    #[cfg(target_os = "macos")]
+    let window = { use tao::platform::macos::WindowBuilderExtMacOS; window.with_titlebar_transparent(true).with_title_hidden(true) };
+    window
+}
+
 /// A prototype plays in a window and a process of its own: whatever its scripts do, the canvas goes on.
 fn play(app: &Arc<App>, events: &tao::event_loop::EventLoopWindowTarget<Do>, url: &str) -> Option<(tao::window::Window, wry::WebView)> {
-    let window = WindowBuilder::new().with_title(NAME).with_inner_size(LogicalSize::new(1200.0, 860.0)).with_focused(trying().is_none()).with_always_on_bottom(trying().is_some()).build(events).ok()?;
+    let window = window(1200.0, 860.0).build(events).ok()?;
     let ours = app.clone();
     let builder = WebViewBuilder::new()
         .with_asynchronous_custom_protocol("design".into(), move |_, request, respond| serve_with(&ours, request, respond))
         .with_navigation_handler(|url| url.starts_with(HOME) || url.starts_with("about:"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+        .with_background_color(paper(false))
         .with_focused(trying().is_none())
         .with_incognito(trying().is_some())
         .with_url(url);

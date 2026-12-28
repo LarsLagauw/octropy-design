@@ -1,5 +1,5 @@
 // Begins everything, and holds the bars: name, tools, zoom, and the small bar for text.
-import { $, RULER, S, ask, button, edit, el, icon, kept, mac, notice, on, setOption, settled, tell, words } from './base.js'
+import { $, RULER, S, ask, button, edit, el, icon, kept, mac, notice, on, setOption, settled, tell, windows, words } from './base.js'
 import { cam, fit, redraw, take, turnTo, talk, outof, toScreen } from './view.js'
 import { layers } from './pick.js'
 import { setTool, stopTyping } from './hands.js'
@@ -8,10 +8,10 @@ import { rename } from './layers.js'
 import { fonts, firstFont } from './design.js'
 import { picker, css, rgba } from './fields.js'
 import { nudgeDone, setText, textSize } from './edits.js'
-import './tokens.js'
 import './parts.js'
+import './tokens.js'
 import './play.js'
-import { faces } from './together.js'
+import { share } from './together.js'
 import './comments.js'
 import { begin, tabPills } from './files.js'
 import './export.js'
@@ -20,19 +20,29 @@ import './fonts.js'
 import './find.js'
 import './crop.js'
 import './history.js'
-import { agentFaces } from './agents.js'
+import { presence } from './agents.js'
+
+/* ---- the bar of the window ---- */
+
+// As the canvas, with the search in the middle. It moves the window; Windows has its buttons and its edges here too, the Mac draws its three lights itself.
+const ask_ = what => () => ask('window', { what })
+$('top').append(el('i'), button(el('span', {}, icon('search'), 'Search', el('kbd', {}, keyText('mod k'))), 'Search', () => run('search'), { id: 'search' }),
+  el('div', {}, button(el('span', {}, icon('sun'), icon('moon')), 'Dark or light', () => run('dark')), windows && [button('minus', 'Minimise', ask_('small')), button('rect', 'Maximise', ask_('zoom')), button('close', 'Close', () => run('quit'))]))
+$('top').onmousedown = e => { if (!e.button && !e.target.closest('button')) ask_(e.detail > 1 ? 'zoom' : 'drag')() }
+if (windows) document.body.append(...['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(side => el('i.edge.' + side, { onpointerdown: ask_(side) })))
 
 /* ---- the bars ---- */
 
-const extras = { bar: [() => tabPills()], topright: [() => agentFaces(), () => el('div.pill.inout', {}, S.fixed ? null : button(el('span', {}, icon('import'), 'Import'), 'Import', () => run('import')), button(el('span', {}, icon('export'), 'Export'), 'Export', () => run('export'))), () => faces(), () => el('div.pill', {}, button('play', tip('play'), () => run('play')))] }
-/** Another part adds buttons to a bar. */
-export const addTo = (bar, f) => { extras[bar].push(f); S.page && dress() }
 const tip = name => `${commands[name][0]}${commands[name][1] ? ` (${keyText(commands[name][1])})` : ''}`
+const words_ = (face, text) => el('span', {}, icon(face), text)
 function dress() {
   const name = el('b', { title: 'Double-click to rename', ondblclick: () => rename(name, S.name, to => tell('rename canvas', to)) }, S.name)
-  $('bar').replaceChildren(el('div.pill', {}, button('down', 'Menu', e => under(e.currentTarget, mainMenu()), { cls: 'only' }), name, el('small', { id: 'saved' }, words.saved)), ...extras.bar.map(f => f()).flat().filter(Boolean))
-  $('topright').replaceChildren(...extras.topright.map(f => f()).flat().filter(Boolean))
-  $('tools').replaceChildren(...['toolSelect', 'toolHand', 'toolFrame', 'toolRect', 'toolEllipse', 'toolPen', 'toolText', 'toolComment'].map(k => button({ toolSelect: 'select', toolHand: 'hand', toolFrame: 'frame', toolRect: 'rect', toolEllipse: 'ellipse', toolPen: 'pen', toolText: 'text', toolComment: 'comment' }[k], tip(k), () => { S.mode !== 'design' && setMode('design'); run(k) }, { 'data-tool': k.slice(4).toLowerCase() })), el('hr'), button('design', 'Design', () => setMode('design'), { 'data-mode': 'design' }), button('proto', 'Prototype', () => setMode('proto'), { 'data-mode': 'proto' }))
+  $('bar').replaceChildren(el('div.pill', {}, button('down', 'Menu', e => under(e.currentTarget, mainMenu()), { cls: 'only' }), name, el('small', {}, words.saved)), ...tabPills())
+  $('middle').replaceChildren(...[presence()].filter(Boolean))
+  $('topright').replaceChildren(el('div.pill.inout', {}, S.fixed ? null : button(words_('import', 'Import'), 'Import', () => run('import')), button(words_('export', 'Export'), 'Export', () => run('export'))),
+    el('div.pill', {}, share(), button('play', tip('play'), () => run('play'), { cls: 'only' })), button(words_('plus', 'Connect AI'), 'Connect an agent', () => tell('connect agent'), { cls: 'main' }))
+  const tool = (face, name) => button(face, tip(name), () => { S.mode !== 'design' && setMode('design'); run(name) }, { 'data-tool': name.slice(4).toLowerCase() }), mode = (face, name, m) => button(face, name, () => setMode(m), { 'data-mode': m })
+  $('tools').replaceChildren(...['Select', 'Hand', 'Frame', 'Rect', 'Ellipse', 'Pen', 'Text'].map(n => tool(n.toLowerCase(), 'tool' + n)), el('hr'), mode('design', 'Design', 'design'), mode('proto', 'Prototype', 'proto'), tool('comment', 'toolComment'))
   $('zoom').replaceChildren(button('minus', tip('zoomOut'), () => run('zoomOut')), button('100%', 'Zoom level', e => zoomMenu(e.currentTarget), { id: 'percent' }), button('plus', tip('zoomIn'), () => run('zoomIn')))
   bars()
 }

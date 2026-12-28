@@ -2,7 +2,7 @@
 import { $, S, ask, button, el, icon, kept, mac, notice, on, setOption, settled, tell, words } from './base.js'
 import { turnTo } from './view.js'
 import { pick, pickedBounds } from './pick.js'
-import { dialog, menu, menuBar } from './commands.js'
+import { dialog, menu, menuBar, under } from './commands.js'
 import { rename } from './layers.js'
 import { choice, line, toggle } from './fields.js'
 
@@ -59,7 +59,7 @@ on('duplicate canvas', async () => open(await ask('duplicate', { path: S.path })
 
 /* ---- the list ---- */
 
-let which = '', how = kept.get('list', { sort: 'changed', rows: false }), all = []
+let how = kept.get('list', { sort: 'changed', rows: false }), all = []
 const ago = t => { const m = (Date.now() / 1000 - t) / 60; return m < 1 ? 'just now' : m < 60 ? `${m | 0} min ago` : m < 1440 ? `${m / 60 | 0} h ago` : m < 10080 ? `${m / 1440 | 0} days ago` : new Date(t * 1000).toLocaleDateString() }
 export async function home() {
   if (S.page) { await pick([]); S.frames.forEach(f => { f.el.remove(); f.label.remove() }); Object.assign(S, { page: null, frames: [], path: '' }); tell('options') }
@@ -79,13 +79,11 @@ export const refresh = () => $('home').hidden || home()
 on('shares', () => $('home').hidden || home())
 function fill() {
   const list = el('div.files' + (how.rows ? '.rows' : ''))
-  const show = () => list.replaceChildren(...all.filter(f => f.name.toLowerCase().includes(which.toLowerCase())).sort((a, b) => how.sort === 'name' ? a.name.localeCompare(b.name) : b[how.sort] - a[how.sort]).map(card), which ? '' : button(el('span', {}, icon('plus'), 'New canvas'), 'New canvas', () => make(), { cls: 'fresh' }))
-  const search = el('input', { value: which, placeholder: 'Search canvases', spellcheck: false, oninput: () => { which = search.value; show() } })
-  if (document.activeElement?.placeholder === search.placeholder) setTimeout(() => search.focus())
+  const show = () => list.replaceChildren(...all.sort((a, b) => how.sort === 'name' ? a.name.localeCompare(b.name) : b[how.sort] - a[how.sort]).map(card))
   const set = v => { kept.set('list', how = { ...how, ...v }); fill() }
   $('home').replaceChildren(el('nav', {}, el('h1', {}, words.app), button(el('span', {}, icon('grid'), 'All canvases'), 'All canvases', () => home(), { ariaPressed: 'true' }), button(el('span', {}, icon('people'), 'Work together'), 'Work together', () => tell('share')), button(el('span', {}, icon('bot'), 'Connect an agent'), 'Connect an agent', () => tell('connect agent')), el('i.gap'), button(el('span', {}, icon('settings'), 'Settings'), 'Settings', () => tell('settings'))),
-    el('main.scrolls', {}, el('header', {}, search, el('i.gap'), button(el('span', {}, icon('folder'), 'Open…'), 'Open a file', () => tell('open file'), { cls: 'box' }), button(el('span', {}, icon('import'), 'Import'), 'Import into a new canvas', () => tell('choose files', 'all'), { cls: 'box' }), button(el('span', {}, icon('plus'), 'New canvas'), 'New canvas', () => make(), { cls: 'main' })),
-      el('div.sorts', {}, el('i.gap'), choice(how.sort, [['changed', 'Last change'], ['name', 'Name'], ['made', 'Newest']], sort => set({ sort }), 'Sort'), button('tiles', 'Tiles', () => set({ rows: false }), { ariaPressed: String(!how.rows) }), button('rows', 'Rows', () => set({ rows: true }), { ariaPressed: String(how.rows) })), list))
+    el('main.scrolls', {}, el('header', {}, el('h2', {}, 'All canvases'), el('i.gap'), choice(how.sort, [['changed', 'Last change'], ['name', 'Name'], ['made', 'Newest']], sort => set({ sort }), 'Sort'), button('tiles', 'Tiles', () => set({ rows: false }), { ariaPressed: String(!how.rows) }), button('rows', 'Rows', () => set({ rows: true }), { ariaPressed: String(how.rows) }),
+      button('Open…', 'Open', e => under(e.currentTarget, [['A canvas…', () => tell('open file')], ['A picture, SVG, PDF or web page…', () => tell('choose files', 'all')]]), { cls: 'box' }), button('New canvas', 'New canvas', () => make(), { cls: 'main' })), list))
   show()
 }
 function card(f) {
@@ -123,11 +121,15 @@ export async function goTo(id) {
 
 /* ---- settings ---- */
 
-const theme = () => { document.documentElement.style.colorScheme = { light: 'light', dark: 'dark' }[S.options.theme] ?? ''; import('./view.js').then(v => v.themed()) }
+// White, unless somebody chooses otherwise. The bar of the window is the system's, so that hears it too.
+const night = matchMedia('(prefers-color-scheme: dark)')
+const theme = () => { const look = S.options.theme ?? 'light', dark = look === 'dark' || look === 'system' && night.matches; document.documentElement.classList.toggle('dark', dark); ask('theme', { look, dark }); import('./view.js').then(v => v.themed()) }
+night.addEventListener('change', theme)
+on('dark or light', () => { setOption('theme', document.documentElement.classList.contains('dark') ? 'light' : 'dark'); theme() })
 on('settings', () => {
   const box = el('div.settings')
   const fill = () => box.replaceChildren(
-    line('Look', choice(S.options.theme ?? '', [['', 'As the system'], ['light', 'Light'], ['dark', 'Dark']], v => { setOption('theme', v || undefined); theme() })),
+    line('Look', choice(S.options.theme ?? 'light', [['light', 'White'], ['dark', 'Dark'], ['system', 'As the system']], v => { setOption('theme', v); theme() })),
     line('Panels', choice(S.options.docked ? '1' : '', [['', 'Float'], ['1', 'At the side']], v => { setOption('docked', !!v); fill() })),
     ...S.page ? [el('h4', {}, 'This canvas'), line('Internet', toggle(S.online, async v => { S.online = v; await ask('online', { c: S.c, on: v }); S.frames.forEach(f => tell('reload', f)); fill() }, 'Internet')), el('p.note', {}, S.online ? 'Frames may load pictures, fonts and scripts from the internet. Whoever runs those servers can see that you do.' : 'Frames load nothing from the internet. Turn this on only for a design you trust.')] : [],
     el('h4', {}, 'Files'), el('p.note', {}, 'Every canvas is one file on this computer. Nothing goes anywhere by itself.'))
@@ -140,7 +142,7 @@ theme()
 
 function sides() {
   document.body.classList.toggle('docked', !!S.options.docked)
-  document.body.style.setProperty('--left', (S.options.left ?? 264) + 'px'); document.body.style.setProperty('--right', (S.options.right ?? 246) + 'px')
+  document.body.style.setProperty('--left', (S.options.left ?? 256) + 'px'); document.body.style.setProperty('--right', (S.options.right ?? 272) + 'px')
 }
 for (const side of ['left', 'right']) {
   const bar = el('i.wider.' + side, { onpointerdown: e => {

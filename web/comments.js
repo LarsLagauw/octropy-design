@@ -3,7 +3,7 @@ import { $, S, ask, button, edit, el, notice, on, round, tell, kept } from './ba
 import { centre, into, outof, talk, toCanvas, toScreen, turnTo } from './view.js'
 import { layerAt } from './pick.js'
 import { setTool, drag } from './hands.js'
-import { addTab, rebuild, showTab } from './layers.js'
+import { rebuildSide } from './design.js'
 import { under } from './commands.js'
 import { P, colourOf, face, here } from './together.js'
 
@@ -15,7 +15,7 @@ const me = () => P.me?.name ?? 'Me', ago = t => { const m = (Date.now() / 1000 -
 const now = () => Math.round(Date.now() / 1000)
 on('opened', async () => { open = home = null; take(await ask('comments', { c: S.c })) })
 on('touched', c => { if (c.comments) take(c.comments); else if (all.length) find() })
-const take = list => { all = list; find(); rebuild('comments') }
+const take = list => { all = list; find(); rebuildSide('comments') }
 
 /** Where each pin stands on the canvas. On a layer it goes along with the layer; when that is gone it stays where it was. */
 async function find() {
@@ -98,10 +98,9 @@ export async function goTo(c) {
   if (at) centre([...at, ...at])
   show(c)
 }
-function panel(box) {
+export function panel(box) {
   const list = all.filter(c => which === 'all' || (which === 'done') === !!c.done && (which !== 'mine' || [c, ...c.answers].some(o => o.by === me() || o.text.includes('@' + me())))).sort((a, b) => b.when - a.when)
-  box.replaceChildren(el('section', {}, el('h4', {}, 'Comments', el('i.gap'), button('plus', 'New comment', () => setTool('comment'))), el('div.seg', {}, [['open', 'Open'], ['mine', 'For me'], ['done', 'Done'], ['all', 'All']].map(([k, t]) => button(t, t, () => { kept.set('comments', which = k); rebuild('comments') }, { ariaPressed: String(which === k) })))),
+  box.replaceChildren(el('section', {}, el('h4', {}, 'Comments', el('i.gap'), button('plus', 'New comment', () => setTool('comment'))), el('div.seg', {}, [['open', 'Open'], ['mine', 'For me'], ['done', 'Done'], ['all', 'All']].map(([k, t]) => button(t, t, () => { kept.set('comments', which = k); rebuildSide('comments') }, { ariaPressed: String(which === k) })))),
     el('div.scrolls.list', {}, list.length ? list.map(c => el('div.said.go', { onclick: () => goTo(c) }, face(c.by, c.by), el('div', {}, el('header', {}, el('b', {}, c.by), el('small', {}, ago(c.when))), el('p', {}, marked(c.text)), c.answers.length ? el('small', {}, `${c.answers.length} answer${c.answers.length > 1 ? 's' : ''}`) : null))) : el('p.note', {}, 'Press ', el('kbd', {}, 'C'), ' and click somewhere to say something about it.')))
 }
-addTab('comments', 'comment', 'Comments', panel)
-export { showTab }
+export const openComments = () => all.filter(c => !c.done).length

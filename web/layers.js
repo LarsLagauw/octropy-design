@@ -6,7 +6,7 @@ import { menu, frameMenu, run } from './commands.js'
 import { body, tree } from './edits.js'
 import { newFrame } from './hands.js'
 
-const panel = $('left'), tabs = {}
+const panel = $('left'), tabs = { layers: null, components: null, tokens: null } // In this order.
 let tab = 'layers', open = new Set(kept.get('open', [])), last = null
 /** Another part gives the panel a tab: its picture, its name, and what is in it. */
 export const addTab = (name, face, label, fill) => { tabs[name] = { face, label, fill }; build() }
@@ -15,7 +15,7 @@ export const showTab = name => { tab = name; setOption('panels', true); build() 
 function build() {
   panel.hidden = !S.options.panels || !S.page
   if (panel.hidden) return
-  const head = el('header', {}, Object.entries(tabs).map(([name, t]) => button(t.face, t.label, () => { tab = name; build() }, { ariaPressed: String(tab === name), cls: 'tab' })).map((b, i) => { if (tab === Object.keys(tabs)[i]) b.append(el('span', {}, b.title)); return b }), el('i.gap'), button('side', 'Hide this panel', () => run('layersPanel')))
+  const head = el('header', {}, Object.entries(tabs).filter(([, t]) => t).map(([name, t]) => button(t.face, t.label, () => { tab = name; build() }, { ariaPressed: String(tab === name), cls: 'tab' })).map(b => { if (b.ariaPressed === 'true') b.append(el('span', {}, b.title)); return b }), el('i.gap'), button('side', 'Hide this panel', () => run('layersPanel')))
   const inside = el('div.inside')
   panel.replaceChildren(head, inside)
   tabs[tab]?.fill(inside)
@@ -66,17 +66,20 @@ const title = o => o.name ?? (o.text && (!o.kids.length || /^(p|h[1-6]|span|a|bu
 let rows = [], drawing = 0
 async function layersPanel(box) {
   const list = el('div.tree.scrolls', { tabIndex: 0 })
-  box.append(pages(), el('section.layers', {}, el('h4', {}, 'Layers', el('i.gap'), button('fold', 'Close all', () => tell('fold')), button('plus', 'New frame', () => tell('new frame'))), list))
+  const find = el('input', { value: wanted, placeholder: 'Search layers', spellcheck: false, ariaLabel: 'Search layers', oninput: () => { wanted = find.value; fill() }, onkeydown: e => { e.stopPropagation(); if (e.key === 'Escape') { wanted = find.value = ''; fill(); find.blur() } } }), typing = document.activeElement?.ariaLabel === 'Search layers'
+  box.append(pages(), el('section.layers', {}, el('h4', {}, 'Layers', el('i.gap'), button('fold', 'Close all', () => tell('fold')), button('plus', 'New frame', () => tell('new frame'))), list), el('label.search', {}, icon('search'), find))
+  if (typing) find.focus()
   list.onkeydown = keys
   list.onpointerleave = () => { marks.hover = null; draw() }
   await fill(list)
 }
 const unfolded = (id, on_) => { on_ ? open.add(id) : open.delete(id); kept.set('open', [...open].slice(-500)) }
+let wanted = ''
 async function fill(list = panel.querySelector('.tree')) {
   if (!list) return
-  const mine = ++drawing, all = []
-  const walk = (list, f, deep, parent) => [...list].reverse().forEach(o => { all.push({ f, o, deep, parent }); if (o.kids.length && open.has(o.id)) walk(o.kids, f, deep + 1, o) })
-  for (const f of [...S.frames].reverse()) { all.push({ f, o: null, deep: 0 }); if (open.has(f.id)) walk((await tree(f)).all, f, 1, null) }
+  const mine = ++drawing, all = [], fits = name => !wanted || (name ?? '').toLowerCase().includes(wanted.toLowerCase())
+  const walk = (list, f, deep, parent) => [...list].reverse().forEach(o => { if (fits(title(o))) all.push({ f, o, deep: wanted ? 1 : deep, parent }); if (o.kids.length && (wanted || open.has(o.id))) walk(o.kids, f, deep + 1, o) })
+  for (const f of [...S.frames].reverse()) { const at = all.length; if (wanted || open.has(f.id)) walk((await tree(f)).all, f, 1, null); if (fits(f.name) || all.length > at) all.splice(at, 0, { f, o: null, deep: 0 }) }
   if (mine !== drawing) return
   rows = all
   const top = list.scrollTop
@@ -94,7 +97,7 @@ function row({ f, o, deep, parent }, i) {
     onpointerenter: async () => { marks.hover = { f, id: o?.id ?? null }; if (o) { const { talk } = await import('./view.js'), { infos } = await import('./pick.js'), [i] = await talk(f, 'info', [o.id]) ?? []; if (i) infos.set(o.id, i) } draw() },
     ondragstart: e => { dragging = i; e.dataTransfer.setData('text/plain', label.textContent); if (!S.picked.some(p => (p.id ?? p.f.id) === id)) pick({ f, id: o?.id ?? null }) },
     ondragover: e => { e.preventDefault(); r.dataset.drop = spot(e, o) }, ondragleave: () => delete r.dataset.drop, ondrop: e => { e.preventDefault(); const how = spot(e, o); delete r.dataset.drop; drop(rows[i], how) },
-  }, button(open.has(id) ? 'down' : 'right', 'Open', e => { e.stopPropagation(); unfolded(id, !open.has(id)); fill() }, { cls: 'fold' + (folds ? '' : ' none') }), icon(o ? face(o) : f.loose ? 'rect' : 'frame'), label, o?.class && title(o) === o.tag ? el('small', {}, o.class.split(' ')[0]) : null,
+  }, button(open.has(id) ? 'down' : 'right', 'Open', e => { e.stopPropagation(); unfolded(id, !open.has(id)); fill() }, { cls: 'fold' + (folds ? '' : ' none') }), icon(o ? face(o) : f.loose ? 'rect' : 'frame'), label, o?.class && title(o) === o.tag ? el('small', {}, o.class.split(' ')[0]) : null, !o && S.busy?.has(f.id) ? el('em', { style: { '--who': S.busy.get(f.id) } }, 'designing…') : null,
   button(locked ? 'lock' : 'unlock', locked ? 'Unlock' : 'Lock', flip('locked', locked), { cls: 'mark' + (locked ? ' is' : '') }), button(hidden ? 'hidden' : 'eye', hidden ? 'Show' : 'Hide', flip('hidden', hidden), { cls: 'mark' + (hidden ? ' is' : '') }))
   return r
 }

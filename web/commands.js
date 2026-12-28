@@ -1,5 +1,5 @@
 // Every command once: its words, its key, where it belongs. The keys, the menus, the search and the list of shortcuts all come from here.
-import { $, S, ask, back, button, el, icon, mac, notice, on, setOption, tell, words } from './base.js'
+import { $, S, ask, back, button, el, icon, kept, mac, notice, on, setOption, tell, words } from './base.js'
 import { cam, centre, fit, inOrder, look, outof, show, turnTo, zoomTo } from './view.js'
 import { draw, layers, pick, pickedBounds, wholeFrames, around } from './pick.js'
 import { distances, setTool, startTyping, stopTyping } from './hands.js'
@@ -23,7 +23,8 @@ const text = what => () => do_.textStyle(what)
 
 // name: [words, key, group, what it does, when it can]
 export const commands = {
-  search: ['Search commands', 'mod k', 'General', () => palette()],
+  search: ['Search', 'mod k', 'General', () => everything().then(palette)],
+  dark: ['Dark or light', '', 'View', () => tell('dark or light')],
   shortcuts: ['Keyboard shortcuts', 'ctrl shift ?', 'General', () => tell('shortcuts')],
   settings: ['Settings…', 'mod ,', 'General', () => tell('settings')],
 
@@ -163,16 +164,18 @@ export const commands = {
   toolComment: ['Comment', 'c', 'Tools', () => setTool('comment')],
 }
 for (let n = 2; n < 10; n++) commands['tab' + n] = ['', `mod Digit${n}`, '', () => tell('tab', n - 2)]
-export const can = name => may(name) && (commands[name][4]?.() ?? true)
+export const can = name => may(name) && (!document.body.classList.contains('home') || HOME.has(name)) && (commands[name][4]?.() ?? true)
+// What there is to do on the list of canvases.
+const HOME = new Set(['search', 'dark', 'new', 'open', 'files', 'settings', 'quit', 'share', 'shortcuts', 'import'])
 // What somebody may do who may only look.
 const LOOK = new Set(['copy', 'copyLink', 'copyPng', 'copyHtml', 'copySelector', 'copyLook', 'find', 'all', 'none', 'rest', 'same', 'into', 'up', 'nextLayer', 'lastLayer', 'toolSelect', 'toolHand'])
 const may = name => { const role = document.body.dataset.role; return !['look', 'comment'].includes(role) || LOOK.has(name) || /^tab/.test(name) || role === 'comment' && name === 'toolComment' || ['General', 'File', 'View'].includes(commands[name][2]) && !['picture', 'import'].includes(name) }
 export async function run(name) {
   // From the menu bar while typing in a field.
   if (/^(undo|redo)$/.test(name) && document.activeElement?.matches('input,textarea')) return document.execCommand(name)
-  if (document.body.classList.contains('home') && !['new', 'open', 'files', 'settings', 'quit', 'share', 'agentsPanel', 'shortcuts', 'import'].includes(name) && !/^tab/.test(name)) return
+  if (document.body.classList.contains('home') && !HOME.has(name) && !/^tab/.test(name)) return
   if (!may(name)) return notice(document.body.dataset.role === 'comment' ? 'You may only comment here.' : 'You may only look here.')
-  if (!can(name)) return
+  if (!can(name) && !/^tab/.test(name)) return
   if (!/^(undo|redo|arrow)/.test(name)) await do_.nudgeDone()
   return commands[name][3]()
 }
@@ -277,7 +280,14 @@ export const mainMenu = () => ['files', 'search', '-', ...['File', 'Edit', 'View
 
 /* ---- the search for commands, and the list of keys ---- */
 
-export function palette(all = Object.entries(commands).filter(([, c]) => c[2] && c[2] !== 'Tools' || c[2] === 'Tools').map(([name, [label, key, group]]) => ({ label, key: keyText(key), group, off: !can(name), go: () => run(name) })), hint = 'Search commands…') {
+/** All there is to find: what can be done, the pages and frames of this canvas, and the other canvases. */
+async function everything() {
+  const files = await ask('files', { also: kept.get('also', []) })
+  return [...Object.entries(commands).filter(([, c]) => c[2]).map(([name, [label, key, group]]) => ({ label, key: keyText(key), group, off: !can(name), go: () => run(name) })),
+    ...S.page ? S.pages.flatMap(p => [{ label: p.name, group: 'Page', go: () => tell('go to place', p.id) }, ...p.frames.filter(f => !f.loose).map(f => ({ label: f.name ?? '', group: 'Frame', go: () => tell('go to place', f.id) }))]) : [],
+    ...files.filter(f => f.path !== S.path).map(f => ({ label: f.name, group: 'Canvas', go: () => tell('go to', f.path) }))]
+}
+export function palette(all, hint = 'Search') {
   const input = el('input', { placeholder: hint, spellcheck: false }), list = el('div.scrolls.list'), d = el('dialog.palette', {}, input, list)
   let at = 0, now = []
   const fill = () => {

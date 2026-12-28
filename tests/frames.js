@@ -43,9 +43,9 @@ await key('z', mod)
 await pick([]); await key('f')
 parts.look({ ...parts.cam, y: parts.cam.y - 200 }, true)
 const [ax, ay] = toScreen([200, 3100])
-await drag(ax, ay, ax + 60, ay + 80)
+await drag(ax, ay, ax + 60, ay + 80, { ctrlKey: true }) // Without clicking into line.
 const n = S.picked[0]?.f
-ok('the frame tool draws one', S.frames.length === count + 1 && n?.name === 'Frame' && near(n.w, 60 / parts.cam.z, 3) && S.tool === 'select', n?.w)
+ok('the frame tool draws one', S.frames.length === count + 1 && n?.name === 'Frame' && near(n.w, 60 / parts.cam.z, 3) && S.tool === 'select', [n?.w, 60 / parts.cam.z])
 await run('duplicate')
 ok('duplicate stands beside it', S.picked[0].f.x === n.x + n.w + 40)
 await run('behind')

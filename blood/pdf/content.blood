@@ -1,0 +1,854 @@
+/// Runs the content of a page: paths, pictures and shadings become SVG, text becomes text.
+namespace design.pdf
+
+/// What is painted with: a colour of a space, or a pattern.
+struct Paint {
+    space: u64
+    values: Vec<f64>
+    alpha: f64
+    pattern: Option<pdf.ObjId>
+}
+
+/// What `q` keeps and `Q` brings back.
+struct State {
+    ctm: Mat
+    fill: Paint
+    stroke: Paint
+    width: f64
+    cap: u64
+    join: u64
+    miter: f64
+    dash: Vec<f64>
+    phase: f64
+    clip: u64
+    mask: u64
+    blend: u64
+    /// Index into the fonts, plus one.
+    font: u64
+    size: f64
+    char_space: f64
+    word_space: f64
+    squeeze: f64
+    leading: f64
+    rise: f64
+    mode: u64
+}
+
+struct Interp {
+    src: Src
+    colors: Colors
+    svg: Svg
+    words: Words
+    names: Names
+    fonts: Vec<Font>
+    font_ids: Map<pdf.ObjId, u64>
+    /// Numbers for font programs: letters of the same program belong to the same face.
+    programs: Map<u64, u64>
+    /// Optional content that is switched off.
+    off: Vec<pdf.ObjId>
+    /// Operators that may still be run on this page.
+    steps: u64
+    depth: u64
+    /// Inside how much switched-off content.
+    hidden: u64
+}
+
+const MOST_STEPS: u64 = 1_500_000
+const MOST_DEPTH: u64 = 10
+
+/// Where the running of one content stream is.
+struct Stream {
+    resources: Option<pdf.ObjId>
+    /// The coordinates the stream began with; patterns are placed in them.
+    base: Mat
+    gs: State
+    saved: Vec<State>
+    args: Vec<Val>
+    path: Vec<Cmd>
+    at: (f64, f64)
+    start: (f64, f64)
+    /// `W` or `W*` seen: clip after the next painting.
+    clip_next: Option<bool>
+    tm: Mat
+    line: Mat
+    /// Outlines of text that is to clip.
+    text_clip: Vec<Cmd>
+    marks: Vec<bool>
+    /// Colour operators are not listened to (uncoloured patterns and glyphs).
+    fixed: bool
+}
+
+fn Paint.black() -> Paint {
+    Paint { space: GRAY, values: [0.0], alpha: 1.0, pattern: .None }
+}
+
+fn State.new(ctm: Mat) -> State {
+    State { ctm, fill: Paint.black(), stroke: Paint.black(), width: 1.0, cap: 0, join: 0, miter: 10.0, dash: [], phase: 0.0, clip: 0, mask: 0, blend: 0, font: 0, size: 1.0, char_space: 0.0, word_space: 0.0, squeeze: 1.0, leading: 0.0, rise: 0.0, mode: 0 }
+}
+
+fn Stream.new(resources: Option<pdf.ObjId>, move gs: State) -> Stream {
+    Stream { resources, base: gs.ctm, gs, saved: [], args: [], path: [], at: (0.0, 0.0), start: (0.0, 0.0), clip_next: .None, tm: Mat.one(), line: Mat.one(), text_clip: [], marks: [], fixed: false }
+}
+
+/// The last `n` numbers before an operator.
+fn Stream.nums(st: Stream, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let have = st.args.len()
+    for i in 0..n {
+        let v: f64 = 0.0
+        if have + i >= n && st.args[have + i - n] is .Num(x) { v = x }
+        out.push(v)
+    }
+    out
+}
+
+fn Stream.num(st: Stream) -> f64 {
+    st.nums(1)[0]
+}
+
+fn Stream.name(st: Stream) -> str {
+    if st.args.len() == 0 { return "" }
+    st.args[st.args.len() - 1].name() ?? ""
+}
+
+/// What the page's resources have under `kind` and `name`.
+fn Interp.resource(mut it: Interp, resources: Option<pdf.ObjId>, kind: str, name: str) -> Option<pdf.ObjId> {
+    let .Some(res) = resources else { return .None }
+    let table = it.src.get(res, kind)
+    let .Some(t) = table else { return .None }
+    it.src.get(t, name)
+}
+
+fn Interp.font(mut it: Interp, resources: Option<pdf.ObjId>, name: str) -> u64 {
+    let found = it.resource(resources, "Font", name)
+    let .Some(dict) = found else { return 0 }
+    it.use_font(dict)
+}
+
+/// The number of the font that `dict` describes, plus one; 0 when there are too many.
+fn Interp.use_font(mut it: Interp, dict: pdf.ObjId) -> u64 {
+    let known: Option<u64> = it.font_ids.get_cloned(dict)
+    if known is .Some(i) { return i + 1 }
+    if it.fonts.len() >= 500 { return 0 }
+    let at = it.fonts.len()
+    let font = load_font(mut it.src, dict, 100 + at)
+    if font.standard is .Some(which) { font.id = which + 1 }
+    if font.file != 0 {
+        let shared: Option<u64> = it.programs.get_cloned(font.file)
+        if shared is .Some(id) {
+            font.id = id
+        } else {
+            it.programs.insert(font.file, font.id)
+        }
+    }
+    it.fonts.push(font)
+    it.font_ids.insert(dict, at)
+    at + 1
+}
+
+/// Runs `code` until its end.
+fn Interp.run(mut it: Interp, code: [u8], mut st: Stream) {
+    let scan = Scan { at: 0 }
+    loop {
+        if it.steps == 0 || it.svg.full() { return }
+        match scan.next(code) {
+            .Eof => break,
+            .Val(v) => if st.args.len() < 1000 { st.args.push(v.clone()) },
+            .Op(o) => {
+                it.steps -= 1
+                if o == "BI" {
+                    it.inline_image(mut scan, code, mut st)
+                } else {
+                    it.operator(o, mut st)
+                }
+                st.args.truncate(0)
+            },
+            _ => (),
+        }
+    }
+}
+
+fn Interp.operator(mut it: Interp, o: str, mut st: Stream) {
+    match o {
+        "q" => if st.saved.len() < 128 { st.saved.push(st.gs.clone()) },
+        "Q" => {
+            let got = try st.saved.pop()
+            if got is .Ok(s) { st.gs = s.clone() }
+        },
+        "cm" => {
+            let n = st.nums(6)
+            st.gs.ctm = st.gs.ctm.then(Mat.from(n))
+        },
+        "w" => st.gs.width = st.num().abs(),
+        "J" => st.gs.cap = st.num().to_u64(),
+        "j" => st.gs.join = st.num().to_u64(),
+        "M" => st.gs.miter = st.num(),
+        "d" => {
+            if st.args.len() >= 2 {
+                st.gs.phase = st.num()
+                st.gs.dash = []
+                if st.args[st.args.len() - 2] is .Arr(items) {
+                    for x in items {
+                        if st.gs.dash.len() < 32 { st.gs.dash.push((x.num() ?? 0.0).abs()) }
+                    }
+                }
+            }
+        },
+        "gs" => it.state_of(st.name(), mut st),
+        "m" => {
+            let n = st.nums(2)
+            if st.path.len() < 200_000 { st.path.push(.M(n[0], n[1])) }
+            st.at = (n[0], n[1])
+            st.start = st.at
+        },
+        "l" => {
+            let n = st.nums(2)
+            if st.path.len() < 200_000 { st.path.push(.L(n[0], n[1])) }
+            st.at = (n[0], n[1])
+        },
+        "c" => {
+            let n = st.nums(6)
+            if st.path.len() < 200_000 { st.path.push(.C(n[0], n[1], n[2], n[3], n[4], n[5])) }
+            st.at = (n[4], n[5])
+        },
+        "v" => {
+            let n = st.nums(4)
+            if st.path.len() < 200_000 { st.path.push(.C(st.at.0, st.at.1, n[0], n[1], n[2], n[3])) }
+            st.at = (n[2], n[3])
+        },
+        "y" => {
+            let n = st.nums(4)
+            if st.path.len() < 200_000 { st.path.push(.C(n[0], n[1], n[2], n[3], n[2], n[3])) }
+            st.at = (n[2], n[3])
+        },
+        "h" => {
+            st.path.push(.Z)
+            st.at = st.start
+        },
+        "re" => {
+            let n = st.nums(4)
+            if st.path.len() < 200_000 {
+                st.path.push(.M(n[0], n[1]))
+                st.path.push(.L(n[0] + n[2], n[1]))
+                st.path.push(.L(n[0] + n[2], n[1] + n[3]))
+                st.path.push(.L(n[0], n[1] + n[3]))
+                st.path.push(.Z)
+            }
+            st.at = (n[0], n[1])
+            st.start = st.at
+        },
+        "S" => it.paint(mut st, false, true, false),
+        "s" => {
+            st.path.push(.Z)
+            it.paint(mut st, false, true, false)
+        },
+        "f" | "F" => it.paint(mut st, true, false, false),
+        "f*" => it.paint(mut st, true, false, true),
+        "B" => it.paint(mut st, true, true, false),
+        "B*" => it.paint(mut st, true, true, true),
+        "b" => {
+            st.path.push(.Z)
+            it.paint(mut st, true, true, false)
+        },
+        "b*" => {
+            st.path.push(.Z)
+            it.paint(mut st, true, true, true)
+        },
+        "n" => it.paint(mut st, false, false, false),
+        "W" => st.clip_next = .Some(false),
+        "W*" => st.clip_next = .Some(true),
+        "CS" | "cs" => {
+            if st.fixed { return }
+            let name = st.name()
+            let space = it.space_named(st.resources, name)
+            let paint = Paint { space, values: it.colors.first(space), alpha: if o == "cs" { st.gs.fill.alpha } else { st.gs.stroke.alpha }, pattern: .None }
+            if o == "cs" { st.gs.fill = paint } else { st.gs.stroke = paint }
+        },
+        "SC" | "SCN" | "sc" | "scn" => {
+            if st.fixed { return }
+            let values: Vec<f64> = []
+            for a in st.args {
+                if a is .Num(x) && values.len() < 32 { values.push(x) }
+            }
+            let pattern: Option<pdf.ObjId> = .None
+            let name = st.name()
+            if name != "" { pattern = it.resource(st.resources, "Pattern", name) }
+            if o == "sc" || o == "scn" {
+                st.gs.fill.values = values
+                st.gs.fill.pattern = pattern
+            } else {
+                st.gs.stroke.values = values
+                st.gs.stroke.pattern = pattern
+            }
+        },
+        "g" | "rg" | "k" | "G" | "RG" | "K" => {
+            if st.fixed { return }
+            let space: u64 = if o == "g" || o == "G" { GRAY } else if o == "rg" || o == "RG" { RGB } else { CMYK }
+            let values = st.nums(it.colors.size(space))
+            let fill = o == "g" || o == "rg" || o == "k"
+            let paint = Paint { space, values, alpha: if fill { st.gs.fill.alpha } else { st.gs.stroke.alpha }, pattern: .None }
+            if fill { st.gs.fill = paint } else { st.gs.stroke = paint }
+        },
+        "sh" => it.shade_area(st.name(), mut st),
+        "Do" => it.object(st.name(), mut st),
+        "BT" => {
+            st.tm = Mat.one()
+            st.line = Mat.one()
+        },
+        "ET" => {
+            if st.text_clip.len() > 0 {
+                let outline = st.text_clip.clone()
+                st.gs.clip = it.svg.clip(st.gs.clip, outline, false, false)
+                st.text_clip = []
+            }
+        },
+        "Tc" => st.gs.char_space = st.num(),
+        "Tw" => st.gs.word_space = st.num(),
+        "Tz" => st.gs.squeeze = st.num() / 100.0,
+        "TL" => st.gs.leading = st.num(),
+        "Ts" => st.gs.rise = st.num(),
+        "Tr" => st.gs.mode = st.num().to_u64(),
+        "Tf" => {
+            if st.args.len() >= 2 {
+                st.gs.size = st.num()
+                let name = st.args[st.args.len() - 2].name() ?? ""
+                st.gs.font = it.font(st.resources, name)
+            }
+        },
+        "Td" | "TD" => {
+            let n = st.nums(2)
+            if o == "TD" { st.gs.leading = -n[1] }
+            st.line = st.line.then(Mat.of(1.0, 0.0, 0.0, 1.0, n[0], n[1]))
+            st.tm = st.line
+        },
+        "Tm" => {
+            let n = st.nums(6)
+            st.line = Mat.from(n)
+            st.tm = st.line
+        },
+        "T*" => next_line(mut st),
+        "Tj" | "TJ" => it.show_text(mut st),
+        "'" => {
+            next_line(mut st)
+            it.show_text(mut st)
+        },
+        "\"" => {
+            if st.args.len() >= 3 {
+                let n = st.args.len()
+                if st.args[n - 3] is .Num(w) { st.gs.word_space = w }
+                if st.args[n - 2] is .Num(c) { st.gs.char_space = c }
+            }
+            next_line(mut st)
+            it.show_text(mut st)
+        },
+        "BMC" => {
+            if st.marks.len() < 64 { st.marks.push(false) }
+        },
+        "BDC" => {
+            let hides = it.switched_off(st)
+            if st.marks.len() < 64 {
+                st.marks.push(hides)
+                if hides { it.hidden += 1 }
+            }
+        },
+        "EMC" => {
+            let got = try st.marks.pop()
+            if got is .Ok(true) { it.hidden -= least(it.hidden, 1) }
+        },
+        // A coloured glyph may choose colours, the other kind takes the text's.
+        "d1" => st.fixed = true,
+        _ => (),
+    }
+}
+
+fn next_line(mut st: Stream) {
+    st.line = st.line.then(Mat.of(1.0, 0.0, 0.0, 1.0, 0.0, -st.gs.leading))
+    st.tm = st.line
+}
+
+/// Whether the marked content that begins here is part of a layer that is off.
+fn Interp.switched_off(mut it: Interp, st: Stream) -> bool {
+    if it.off.len() == 0 || st.args.len() < 2 { return false }
+    let n = st.args.len()
+    if (st.args[n - 2].name() ?? "") != "OC" { return false }
+    let name = st.args[n - 1].name() ?? ""
+    let found = it.resource(st.resources, "Properties", name)
+    let .Some(group) = found else { return false }
+    it.is_off(group)
+}
+
+/// A layer, or a set of layers with a rule for when it shows.
+fn Interp.is_off(mut it: Interp, group: pdf.ObjId) -> bool {
+    if it.src.name_of(group, "Type") != "OCMD" { return it.off.contains(group) }
+    let members = it.src.get(group, "OCGs")
+    let .Some(m) = members else { return false }
+    let all: Vec<pdf.ObjId> = []
+    if it.src.is_dict(m) {
+        all.push(m)
+    } else {
+        for x in it.src.items(m) { all.push(it.src.resolve(x)) }
+    }
+    if all.len() == 0 { return false }
+    let off: u64 = 0
+    for g in all {
+        if it.off.contains(g) { off += 1 }
+    }
+    let on = all.len() - off
+    let shows: bool = match it.src.name_of(group, "P") {
+        "AllOn" => off == 0,
+        "AnyOff" => off > 0,
+        "AllOff" => on == 0,
+        _ => on > 0,
+    }
+    !shows
+}
+
+/// `gs`: settings kept in the resources.
+fn Interp.state_of(mut it: Interp, name: str, mut st: Stream) {
+    let found = it.resource(st.resources, "ExtGState", name)
+    let .Some(d) = found else { return }
+    let width = it.src.num_of(d, "LW")
+    if width is .Some(v) { st.gs.width = v }
+    let cap = it.src.num_of(d, "LC")
+    if cap is .Some(v) { st.gs.cap = v.to_u64() }
+    let join = it.src.num_of(d, "LJ")
+    if join is .Some(v) { st.gs.join = v.to_u64() }
+    let miter = it.src.num_of(d, "ML")
+    if miter is .Some(v) { st.gs.miter = v }
+    let fill = it.src.num_of(d, "ca")
+    if fill is .Some(v) { st.gs.fill.alpha = between(v, 0.0, 1.0) }
+    let stroke = it.src.num_of(d, "CA")
+    if stroke is .Some(v) { st.gs.stroke.alpha = between(v, 0.0, 1.0) }
+    let blend = it.src.get(d, "BM")
+    if blend is .Some(b) {
+        let one = it.src.name(b)
+        if one is .Some(n) {
+            st.gs.blend = blend_number(n)
+        } else {
+            let all = it.src.items(b)
+            if all.len() > 0 { st.gs.blend = blend_number(it.src.name(all[0]) ?? "") }
+        }
+    }
+    let font = it.src.items_of(d, "Font")
+    if font.len() == 2 {
+        let dict = it.src.resolve(font[0])
+        st.gs.font = it.use_font(dict)
+        st.gs.size = it.src.num(font[1]) ?? st.gs.size
+    }
+    let mask = it.src.get(d, "SMask")
+    if mask is .Some(m) {
+        st.gs.mask = if it.src.is_dict(m) { it.soft_mask(m, st) } else { 0 }
+    }
+}
+
+fn between(v: f64, low: f64, high: f64) -> f64 {
+    if v < low { low } else if v > high { high } else { v }
+}
+
+/// A soft mask: a group drawn by itself, whose alpha or brightness says what shows.
+fn Interp.soft_mask(mut it: Interp, mask: pdf.ObjId, st: Stream) -> u64 {
+    let group = it.src.get(mask, "G")
+    let .Some(g) = group else { return 0 }
+    if it.depth >= MOST_DEPTH { return 0 }
+    let luminosity = it.src.name_of(mask, "S") == "Luminosity"
+    let backdrop = it.src.nums_of(mask, "BC")
+    let light = backdrop.len() > 0 && backdrop[0] > 0.5 && backdrop.len() < 4
+    it.svg.begin()
+    let gs = State.new(st.gs.ctm)
+    gs.clip = st.gs.clip
+    it.form(g, gs, st.resources)
+    let body = it.svg.end()
+    let id = it.svg.id()
+    let box = "x=\"0\" y=\"0\" width=\"${short(it.svg.wide)}\" height=\"${short(it.svg.high)}\""
+    let out = "<mask id=\"m$id\" maskUnits=\"userSpaceOnUse\" $box"
+    out.push(if luminosity { ">" } else { " style=\"mask-type:alpha\">" })
+    if luminosity && light { out.push("<rect $box fill=\"#ffffff\"/>") }
+    out.push(body)
+    out.push("</mask>")
+    it.svg.define(out)
+    id
+}
+
+fn Interp.space_named(mut it: Interp, resources: Option<pdf.ObjId>, name: str) -> u64 {
+    if name == "DeviceGray" { return GRAY }
+    if name == "DeviceRGB" { return RGB }
+    if name == "DeviceCMYK" { return CMYK }
+    if name == "Pattern" { return it.colors.add(.Pattern(.None)) }
+    let found = it.resource(resources, "ColorSpace", name)
+    let .Some(x) = found else { return GRAY }
+    read_space(mut it.src, mut it.colors, x, resources, 0)
+}
+
+/// The colour of a paint that is no pattern.
+fn Interp.colour(it: Interp, paint: Paint) -> (f64, f64, f64) {
+    it.colors.rgb(paint.space, paint.values, 0)
+}
+
+fn Interp.alpha_of_paint(it: Interp, paint: Paint) -> f64 {
+    if it.colors.spaces[paint.space] is .Blank { 0.0 } else { paint.alpha }
+}
+
+fn wrap_of(gs: State, clip: u64) -> Wrap {
+    Wrap { clip, mask: gs.mask, blend: gs.blend }
+}
+
+/// Whether these lines are a rectangle with sides along the page's.
+fn straight(cmds: Vec<Cmd>) -> bool {
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let moves: u64 = 0
+    for c in cmds {
+        match c {
+            .M(x, y) => {
+                moves += 1
+                xs.push(x)
+                ys.push(y)
+            },
+            .L(x, y) => {
+                xs.push(x)
+                ys.push(y)
+            },
+            .Z => (),
+            _ => return false,
+        }
+        if moves > 1 || xs.len() > 5 { return false }
+    }
+    if xs.len() < 4 { return false }
+    if xs.len() == 5 && ((xs[4] - xs[0]).abs() > 0.01 || (ys[4] - ys[0]).abs() > 0.01) { return false }
+    let flat = (ys[0] - ys[1]).abs() < 0.01
+    for i in 0..4u64 {
+        let j = (i + 1) % 4
+        let along_x = (ys[i] - ys[j]).abs() < 0.01
+        let along_y = (xs[i] - xs[j]).abs() < 0.01
+        if (i % 2 == 0) == flat {
+            if !along_x { return false }
+        } else {
+            if !along_y { return false }
+        }
+    }
+    true
+}
+
+/// The rectangle of an area, as a path.
+fn rect_path(b: Box4) -> Vec<Cmd> {
+    [.M(b.x0, b.y0), .L(b.x1, b.y0), .L(b.x1, b.y1), .L(b.x0, b.y1), .Z]
+}
+
+/// Paints the path that was built, then lets a waiting clip act.
+fn Interp.paint(mut it: Interp, mut st: Stream, fill: bool, stroke: bool, even: bool) {
+    if st.path.len() > 0 {
+        let device = turned(st.path, st.gs.ctm)
+        if it.hidden == 0 && (fill || stroke) { it.draw_path(st, device, fill, stroke, even) }
+        if st.clip_next is .Some(odd) {
+            let is_box = straight(device)
+            st.gs.clip = it.svg.clip(st.gs.clip, device, odd, is_box)
+        }
+    }
+    st.clip_next = .None
+    st.path = []
+}
+
+fn Interp.draw_path(mut it: Interp, st: Stream, device: Vec<Cmd>, fill: bool, stroke: bool, even: bool) {
+    let gs = st.gs.clone()
+    let m = gs.ctm
+    let bounds = box_of(device)
+    // A thin line is at least to be seen.
+    let scale = m.scale()
+    let wide: f64 = std.f64.max(gs.width * scale, 0.25)
+    if stroke {
+        let out: f64 = wide / 2.0 * (if gs.join == 0 { std.f64.max(1.0, std.f64.min(gs.miter, 10.0)) } else { 1.5 })
+        bounds.x0 -= out
+        bounds.y0 -= out
+        bounds.x1 += out
+        bounds.y1 += out
+    }
+    let need = it.svg.needs(gs.clip, bounds)
+    let .Some(clip) = need else { return }
+    let data = path_text(device)
+    let rule: str = if even { " fill-rule=\"evenodd\"" } else { "" }
+    let fill_pattern = fill && gs.fill.pattern is .Some(_)
+    if fill_pattern { it.fill_pattern(st, device, even, clip) }
+    let paint_fill = fill && !fill_pattern && it.alpha_of_paint(gs.fill) > 0.0
+    let paint_stroke = stroke && it.alpha_of_paint(gs.stroke) > 0.0
+    if !paint_fill && !paint_stroke { return }
+    let filled = "fill=\"none\""
+    if paint_fill {
+        filled = "fill=\"${hex_colour(it.colour(gs.fill))}\"$rule"
+        if gs.fill.alpha < 1.0 { filled.push(" fill-opacity=\"${short(gs.fill.alpha)}\"") }
+    }
+    if !paint_stroke {
+        it.svg.put("<path d=\"$data\" $filled/>", wrap_of(gs, clip))
+        return
+    }
+    // A stroke keeps its shape under any matrix only when drawn in the coordinates of the PDF.
+    let even_matrix = m.even()
+    let unit: f64 = if even_matrix { scale } else { 1.0 }
+    let width: f64 = if even_matrix { wide } else { std.f64.max(gs.width, if scale > 0.0 { 0.25 / scale } else { 0.0 }) }
+    let colour: str = ""
+    if gs.stroke.pattern is .Some(p) {
+        colour = it.stroke_pattern(st, p)
+    } else {
+        colour = hex_colour(it.colour(gs.stroke))
+    }
+    let line = " stroke=\"$colour\" stroke-width=\"${short(width)}\""
+    if gs.cap == 1 { line.push(" stroke-linecap=\"round\"") }
+    if gs.cap == 2 { line.push(" stroke-linecap=\"square\"") }
+    if gs.join == 1 {
+        line.push(" stroke-linejoin=\"round\"")
+    } else if gs.join == 2 {
+        line.push(" stroke-linejoin=\"bevel\"")
+    } else if gs.miter != 4.0 && gs.miter >= 1.0 {
+        line.push(" stroke-miterlimit=\"${short(gs.miter)}\"")
+    }
+    let total: f64 = 0.0
+    for d in gs.dash { total += d }
+    if total > 0.0 {
+        let dashes = ""
+        for i in 0..gs.dash.len() {
+            if i > 0 { dashes.push(" ") }
+            dashes.push(short(gs.dash[i] * unit))
+        }
+        line.push(" stroke-dasharray=\"$dashes\"")
+        if gs.phase != 0.0 { line.push(" stroke-dashoffset=\"${short(gs.phase * unit)}\"") }
+    }
+    if gs.stroke.alpha < 1.0 { line.push(" stroke-opacity=\"${short(gs.stroke.alpha)}\"") }
+    if even_matrix {
+        it.svg.put("<path d=\"$data\" $filled$line/>", wrap_of(gs, clip))
+    } else {
+        let own = path_text(st.path)
+        it.svg.put("<path d=\"$own\" transform=\"${matrix_text(m)}\" $filled$line/>", wrap_of(gs, clip))
+    }
+}
+
+/// A pattern as the colour of a line: the gradient, or a middle colour for what is more than that.
+fn Interp.stroke_pattern(mut it: Interp, st: Stream, pattern: pdf.ObjId) -> str {
+    if (it.src.num_of(pattern, "PatternType") ?? 0.0) == 2.0 {
+        let dict = it.src.get(pattern, "Shading")
+        if dict is .Some(d) {
+            let got = read_shading(mut it.src, mut it.colors, d, st.resources)
+            if got is .Some(sh) {
+                let numbers = it.src.nums_of(pattern, "Matrix")
+                let id = gradient(mut it.svg, it.colors, sh, st.base.then(Mat.from(numbers)))
+                if id is .Some(n) { return "url(#g$n)" }
+            }
+        }
+    }
+    if it.colors.spaces[st.gs.stroke.space] is .Pattern(.Some(_)) { return hex_colour(it.colour(st.gs.stroke)) }
+    "#808080"
+}
+
+/// Fills a path with a shading pattern or a tiling pattern.
+fn Interp.fill_pattern(mut it: Interp, st: Stream, device: Vec<Cmd>, even: bool, clip: u64) {
+    let gs = st.gs.clone()
+    let .Some(pattern) = gs.fill.pattern else { return }
+    let numbers = it.src.nums_of(pattern, "Matrix")
+    let m = st.base.then(Mat.from(numbers))
+    let data = path_text(device)
+    let more = ""
+    if even { more.push(" fill-rule=\"evenodd\"") }
+    if gs.fill.alpha < 1.0 { more.push(" fill-opacity=\"${short(gs.fill.alpha)}\"") }
+    let kind = it.src.num_of(pattern, "PatternType") ?? 0.0
+    if kind == 2.0 {
+        let dict = it.src.get(pattern, "Shading")
+        let .Some(d) = dict else { return }
+        let got = read_shading(mut it.src, mut it.colors, d, st.resources)
+        let .Some(sh) = got else { return }
+        if sh.kind == 2 || sh.kind == 3 {
+            let id = gradient(mut it.svg, it.colors, sh, m)
+            if id is .Some(n) { it.svg.put("<path d=\"$data\" fill=\"url(#g$n)\"$more/>", wrap_of(gs, clip)) }
+            return
+        }
+        // Painted as a picture, kept to the path.
+        let inner = it.svg.clip(gs.clip, device, even, straight(device))
+        let area = box_of(device).meet(it.svg.clips[gs.clip].area)
+        it.painted(sh, m, area, gs, inner)
+        return
+    }
+    if kind == 1.0 {
+        let id = it.tiling(st, pattern, m)
+        if id is .Some(n) { it.svg.put("<path d=\"$data\" fill=\"url(#p$n)\"$more/>", wrap_of(gs, clip)) }
+    }
+}
+
+/// The `<pattern>` of a tiling pattern: its cell, drawn once.
+fn Interp.tiling(mut it: Interp, st: Stream, pattern: pdf.ObjId, m: Mat) -> Option<u64> {
+    if it.depth >= MOST_DEPTH { return .None }
+    let code = it.src.stream(pattern)
+    let .Some(bytes) = code else { return .None }
+    let bbox = it.src.nums_of(pattern, "BBox")
+    if bbox.len() < 4 { return .None }
+    let x0 = std.f64.min(bbox[0], bbox[2])
+    let y0 = std.f64.min(bbox[1], bbox[3])
+    let x1 = std.f64.max(bbox[0], bbox[2])
+    let y1 = std.f64.max(bbox[1], bbox[3])
+    let wide = (it.src.num_of(pattern, "XStep") ?? (x1 - x0)).abs()
+    let high = (it.src.num_of(pattern, "YStep") ?? (y1 - y0)).abs()
+    if wide <= 0.0 || high <= 0.0 { return .None }
+    let resources = it.src.get(pattern, "Resources")
+    let area = Box4 { x0, y0, x1, y1 }
+    let gs = State.new(Mat.one())
+    gs.clip = it.svg.root(rect_path(area), area)
+    let fixed = (it.src.num_of(pattern, "PaintType") ?? 1.0) == 2.0
+    if fixed {
+        // Without colours of its own: the ones named with the pattern.
+        let base: u64 = GRAY
+        if it.colors.spaces[st.gs.fill.space] is .Pattern(.Some(b)) { base = b }
+        gs.fill = Paint { space: base, values: st.gs.fill.values.clone(), alpha: 1.0, pattern: .None }
+        gs.stroke = gs.fill.clone()
+    }
+    let cell = Stream.new(resources, gs)
+    cell.fixed = fixed
+    it.svg.begin()
+    it.depth += 1
+    it.run(bytes.view_of(), mut cell)
+    it.depth -= 1
+    let body = it.svg.end()
+    let id = it.svg.id()
+    let out = "<pattern id=\"p$id\" patternUnits=\"userSpaceOnUse\" x=\"${short(x0)}\" y=\"${short(y0)}\" width=\"${short(wide)}\" height=\"${short(high)}\" viewBox=\"${short(x0)} ${short(y0)} ${short(wide)} ${short(high)}\" patternTransform=\"${matrix_text(m)}\">"
+    out.push(body)
+    out.push("</pattern>")
+    it.svg.define(out)
+    .Some(id)
+}
+
+/// Kinds of shading that SVG has no gradient for, as a picture.
+fn Interp.painted(mut it: Interp, sh: Shading, m: Mat, area: Box4, gs: State, clip: u64) {
+    let got = painted_shading(it.colors, sh, m, area)
+    let .Some(x) = got else { return }
+    let b = x.1
+    let more = ""
+    if gs.fill.alpha < 1.0 { more.push(" opacity=\"${short(gs.fill.alpha)}\"") }
+    let element = "<image x=\"${short(b.x0)}\" y=\"${short(b.y0)}\" width=\"${short(b.x1 - b.x0)}\" height=\"${short(b.y1 - b.y0)}\" preserveAspectRatio=\"none\"$more href=\"${x.0}\"/>"
+    it.svg.put(element, wrap_of(gs, clip))
+}
+
+/// `sh`: paints a shading over all that the clip leaves.
+fn Interp.shade_area(mut it: Interp, name: str, mut st: Stream) {
+    if it.hidden > 0 { return }
+    let found = it.resource(st.resources, "Shading", name)
+    let .Some(dict) = found else { return }
+    let got = read_shading(mut it.src, mut it.colors, dict, st.resources)
+    let .Some(sh) = got else { return }
+    let gs = st.gs.clone()
+    let area = it.svg.clips[gs.clip].area
+    if area.x1 <= area.x0 || area.y1 <= area.y0 { return }
+    let need = it.svg.needs(gs.clip, area)
+    let .Some(clip) = need else { return }
+    if sh.kind == 2 || sh.kind == 3 {
+        let id = gradient(mut it.svg, it.colors, sh, gs.ctm)
+        if id is .Some(n) {
+            let more = ""
+            if gs.fill.alpha < 1.0 { more.push(" fill-opacity=\"${short(gs.fill.alpha)}\"") }
+            let data = path_text(rect_path(area.meet(Box4 { x0: 0.0, y0: 0.0, x1: it.svg.wide, y1: it.svg.high })))
+            it.svg.put("<path d=\"$data\" fill=\"url(#g$n)\"$more/>", wrap_of(gs, clip))
+        }
+        return
+    }
+    it.painted(sh, gs.ctm, area, gs, clip)
+}
+
+/// `Do`: a form or a picture.
+fn Interp.object(mut it: Interp, name: str, mut st: Stream) {
+    let found = it.resource(st.resources, "XObject", name)
+    let .Some(x) = found else { return }
+    let layer = it.src.get(x, "OC")
+    if layer is .Some(group) && it.is_off(group) { return }
+    let kind = it.src.name_of(x, "Subtype")
+    if kind == "Form" {
+        it.form(x, st.gs.clone(), st.resources)
+    } else if kind == "Image" && it.hidden == 0 {
+        it.image(x, st.gs, st.resources)
+    }
+}
+
+/// A form: content of its own with its own matrix, kept to its box. A transparency group is drawn as one thing.
+fn Interp.form(mut it: Interp, x: pdf.ObjId, move gs: State, resources: Option<pdf.ObjId>) {
+    if it.depth >= MOST_DEPTH { return }
+    let code = it.src.stream(x)
+    let .Some(bytes) = code else { return }
+    let matrix = it.src.nums_of(x, "Matrix")
+    if matrix.len() == 6 { gs.ctm = gs.ctm.then(Mat.from(matrix)) }
+    let own = it.src.get(x, "Resources")
+    let inner: Option<pdf.ObjId> = resources
+    if own is .Some(r) { inner = .Some(r) }
+    let bbox = it.src.nums_of(x, "BBox")
+    if bbox.len() == 4 {
+        let area = Box4 { x0: std.f64.min(bbox[0], bbox[2]), y0: std.f64.min(bbox[1], bbox[3]), x1: std.f64.max(bbox[0], bbox[2]), y1: std.f64.max(bbox[1], bbox[3]) }
+        let device = turned(rect_path(area), gs.ctm)
+        gs.clip = it.svg.clip(gs.clip, device, false, straight(device))
+    }
+    let grouped = false
+    let group = it.src.get(x, "Group")
+    if group is .Some(g) { grouped = it.src.name_of(g, "S") == "Transparency" }
+    let outer = Wrap { clip: 0, mask: gs.mask, blend: gs.blend }
+    let alpha = gs.fill.alpha
+    let apart = grouped && (alpha < 1.0 || gs.mask != 0 || gs.blend != 0)
+    if apart {
+        gs.fill.alpha = 1.0
+        gs.stroke.alpha = 1.0
+        gs.mask = 0
+        gs.blend = 0
+        it.svg.begin()
+    }
+    let stream = Stream.new(inner, gs)
+    it.depth += 1
+    it.run(bytes.view_of(), mut stream)
+    it.depth -= 1
+    // Marked content left open inside does not hide what follows.
+    for m in stream.marks {
+        if m { it.hidden -= least(it.hidden, 1) }
+    }
+    if apart {
+        let body = it.svg.end()
+        if body.len() > 0 {
+            let element = "<g"
+            if alpha < 1.0 { element.push(" opacity=\"${short(alpha)}\"") }
+            element.push(">")
+            element.push(body)
+            element.push("</g>")
+            it.svg.put(element, outer)
+        }
+    }
+}
+
+/// The appearance of an annotation, placed into its rectangle.
+fn Interp.annotation(mut it: Interp, annot: pdf.ObjId, page: Mat, resources: Option<pdf.ObjId>) {
+    let flags = (it.src.num_of(annot, "F") ?? 0.0).to_u64()
+    // Hidden, or not to be seen on screen.
+    if (flags & 2) != 0 || (flags & 32) != 0 { return }
+    let layer = it.src.get(annot, "OC")
+    if layer is .Some(group) && it.is_off(group) { return }
+    let looks = it.src.get(annot, "AP")
+    let .Some(ap) = looks else { return }
+    let normal = it.src.get(ap, "N")
+    let .Some(form) = normal else { return }
+    let bbox = it.src.nums_of(form, "BBox")
+    if bbox.len() != 4 {
+        // One of several states.
+        let state = it.src.name_of(annot, "AS")
+        let chosen = it.src.get(form, state)
+        let .Some(one) = chosen else { return }
+        form = one
+        bbox = it.src.nums_of(form, "BBox")
+    }
+    let rect = it.src.nums_of(annot, "Rect")
+    if bbox.len() != 4 || rect.len() != 4 { return }
+    let matrix = it.src.nums_of(form, "Matrix")
+    let m = if matrix.len() == 6 { Mat.from(matrix) } else { Mat.one() }
+    let b = Box4.empty()
+    for x in [bbox[0], bbox[2]] {
+        for y in [bbox[1], bbox[3]] {
+            let p = m.apply(x, y)
+            b.add(p.0, p.1)
+        }
+    }
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    if w <= 0.0 || h <= 0.0 { return }
+    let x0 = std.f64.min(rect[0], rect[2])
+    let y0 = std.f64.min(rect[1], rect[3])
+    let sx = (rect[2] - rect[0]).abs() / w
+    let sy = (rect[3] - rect[1]).abs() / h
+    let gs = State.new(page.then(Mat.of(sx, 0.0, 0.0, sy, x0 - b.x0 * sx, y0 - b.y0 * sy)))
+    it.form(form, gs, resources)
+}

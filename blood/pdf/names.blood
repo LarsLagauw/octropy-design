@@ -1,0 +1,78 @@
+/// What a glyph name stands for (the Adobe Glyph List and its ways of writing code points).
+namespace design.pdf
+
+struct Names {
+    known: Map<str, str>
+    zapf: Map<str, str>
+}
+
+fn hex_number(text: str) -> Option<u64> {
+    let v: u64 = 0
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let got = hex_value(text.byte(i))
+        let .Some(d) = got else { return .None }
+        v = v * 16 + d.to_u64()
+        n += 1
+        if n > 8 { return .None }
+    }
+    if n == 0 { .None } else { .Some(v) }
+}
+
+fn entries_into(mut map: Map<str, str>, part: str) {
+    for entry in part.split(";") {
+        let gap = entry.find(" ") catch { NotFound {} => continue }
+        let name = entry[..gap].clone()
+        let letters = ""
+        let codes = entry[gap + 1..].clone()
+        for code in codes.split(",") {
+            let v = hex_number(code.clone())
+            if v is .Some(x) { push_code(mut letters, x) }
+        }
+        map.insert(move name, move letters)
+    }
+}
+
+fn Names.new() -> Names {
+    let n = Names { known: Map.new(), zapf: Map.new() }
+    for i in 0..GLYPH_NAMES.len() { entries_into(mut n.known, GLYPH_NAMES[i]) }
+    for i in 0..ZAPF_NAMES.len() { entries_into(mut n.zapf, ZAPF_NAMES[i]) }
+    n
+}
+
+/// The text a glyph of this name shows; "" when nobody can tell.
+fn Names.letters(n: Names, name: str, zapf: bool) -> str {
+    let out = ""
+    let base = name.clone()
+    let dot = name.find(".") catch { NotFound {} => name.len() }
+    if dot > 0 { base = name[..dot].clone() }
+    for part in base.split("_") {
+        let p = part.clone()
+        if zapf {
+            let got: Option<str> = n.zapf.get_cloned(p)
+            if got is .Some(x) {
+                out.push(x)
+                continue
+            }
+        }
+        let got: Option<str> = n.known.get_cloned(p)
+        if got is .Some(x) {
+            out.push(x)
+            continue
+        }
+        if p.len() >= 7 && p.starts_with("uni") && (p.len() - 3) % 4 == 0 {
+            let i: u64 = 3
+            while i + 4 <= p.len() {
+                let v = hex_number(p[i..i + 4].clone())
+                if v is .Some(x) { push_code(mut out, x) }
+                i += 4
+            }
+            continue
+        }
+        if p.len() >= 5 && p.len() <= 7 && p.starts_with("u") {
+            let v = hex_number(p[1..].clone())
+            if v is .Some(x) { push_code(mut out, x) }
+        }
+    }
+    out
+}

@@ -1,0 +1,293 @@
+/// Reads the words of content streams, CMaps and Type 1 fonts: they share PostScript's syntax.
+namespace design.pdf
+
+pub enum Val {
+    Num(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Arr(Vec<Val>)
+    Dict(Vec<(str, Val)>)
+    Bool(bool)
+    Null
+}
+
+enum Tok {
+    Val(Val)
+    /// An operator or keyword.
+    Op(str)
+    ArrOpen
+    ArrClose
+    DictOpen
+    DictClose
+    Eof
+}
+
+struct Scan {
+    at: u64
+}
+
+const MAX_NESTING: u64 = 24
+const MAX_ELEMENTS: u64 = 200_000
+
+fn Val.num(v: Val) -> Option<f64> {
+    match v {
+        .Num(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+fn Val.name(v: Val) -> Option<str> {
+    match v {
+        .Name(n) => .Some(n.clone()),
+        _ => .None,
+    }
+}
+
+/// The value of a key in a dictionary value.
+fn Val.entry(v: Val, key: str) -> Option<view Val> from { v } {
+    if v is .Dict(entries) {
+        for i in 0..entries.len() {
+            if entries[i].0 == key { return .Some(entries[i].1) }
+        }
+    }
+    .None
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12
+}
+
+fn is_delimiter(b: u8) -> bool {
+    b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%'
+}
+
+fn is_regular(b: u8) -> bool {
+    !is_space(b) && !is_delimiter(b)
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+fn Scan.space(mut s: Scan, src: [u8]) {
+    while s.at < src.len() {
+        let b = src[s.at]
+        if is_space(b) {
+            s.at += 1
+        } else if b == '%' {
+            while s.at < src.len() && src[s.at] != '\n' && src[s.at] != '\r' { s.at += 1 }
+        } else {
+            return
+        }
+    }
+}
+
+fn number(src: [u8]) -> Option<f64> {
+    let n = src.len()
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    while i < n && (src[i] == '-' || src[i] == '+') {
+        if src[i] == '-' { sign = -1.0 }
+        i += 1
+    }
+    let whole: f64 = 0.0
+    let digits: u64 = 0
+    while i < n && src[i] >= '0' && src[i] <= '9' {
+        whole = whole * 10.0 + (src[i] - '0').to_f64()
+        digits += 1
+        i += 1
+    }
+    if i < n && src[i] == '.' {
+        i += 1
+        let place: f64 = 0.1
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            whole += (src[i] - '0').to_f64() * place
+            place *= 0.1
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return .None }
+    // Exponents are not PDF, but some writers put them.
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        let text = std.text.from_utf8_lossy(src)
+        return .Some(std.num.parse_f64(text) ?? 0.0)
+    }
+    .Some(sign * whole)
+}
+
+fn Scan.string(mut s: Scan, src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let open: u64 = 1
+    while s.at < src.len() {
+        let b = src[s.at]
+        s.at += 1
+        if b == '\\' {
+            if s.at >= src.len() { break }
+            let c = src[s.at]
+            s.at += 1
+            if c == 'n' {
+                out.push('\n')
+            } else if c == 'r' {
+                out.push('\r')
+            } else if c == 't' {
+                out.push('\t')
+            } else if c == 'b' {
+                out.push(8)
+            } else if c == 'f' {
+                out.push(12)
+            } else if c >= '0' && c <= '7' {
+                let v: u64 = (c - '0').to_u64()
+                for _ in 0..2 {
+                    if s.at < src.len() && src[s.at] >= '0' && src[s.at] <= '7' {
+                        v = v * 8 + (src[s.at] - '0').to_u64()
+                        s.at += 1
+                    }
+                }
+                out.push((v & 255).to_u8())
+            } else if c == '\r' {
+                if s.at < src.len() && src[s.at] == '\n' { s.at += 1 }
+            } else if c != '\n' {
+                out.push(c)
+            }
+        } else if b == '(' {
+            open += 1
+            out.push(b)
+        } else if b == ')' {
+            open -= 1
+            if open == 0 { break }
+            out.push(b)
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+fn Scan.hex(mut s: Scan, src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    while s.at < src.len() {
+        let b = src[s.at]
+        s.at += 1
+        if b == '>' { break }
+        let got = hex_value(b)
+        let .Some(v) = got else { continue }
+        if half is .Some(h) {
+            out.push(h * 16 + v)
+            half = .None
+        } else {
+            half = .Some(v)
+        }
+    }
+    if half is .Some(h) { out.push(h * 16) }
+    out
+}
+
+fn Scan.name(mut s: Scan, src: [u8]) -> str {
+    let out: Vec<u8> = []
+    while s.at < src.len() && is_regular(src[s.at]) {
+        let b = src[s.at]
+        s.at += 1
+        if b == '#' && s.at + 1 < src.len() {
+            let hi = hex_value(src[s.at])
+            let lo = hex_value(src[s.at + 1])
+            if hi is .Some(h) && lo is .Some(l) {
+                out.push(h * 16 + l)
+                s.at += 2
+                continue
+            }
+        }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn Scan.token(mut s: Scan, src: [u8]) -> Tok {
+    s.space(src)
+    if s.at >= src.len() { return .Eof }
+    let b = src[s.at]
+    s.at += 1
+    if b == '/' { return .Val(.Name(s.name(src))) }
+    if b == '(' { return .Val(.Str(s.string(src))) }
+    if b == '<' {
+        if s.at < src.len() && src[s.at] == '<' {
+            s.at += 1
+            return .DictOpen
+        }
+        return .Val(.Str(s.hex(src)))
+    }
+    if b == '>' {
+        if s.at < src.len() && src[s.at] == '>' { s.at += 1 }
+        return .DictClose
+    }
+    if b == '[' { return .ArrOpen }
+    if b == ']' { return .ArrClose }
+    if b == '{' { return .Op("{") }
+    if b == '}' { return .Op("}") }
+    if b == ')' { return .Op(")") }
+    let from = s.at - 1
+    while s.at < src.len() && is_regular(src[s.at]) { s.at += 1 }
+    let word: view [u8] = src[from..s.at]
+    let n = number(word)
+    if n is .Some(v) { return .Val(.Num(v)) }
+    let text = std.text.from_utf8_lossy(word)
+    if text == "true" { return .Val(.Bool(true)) }
+    if text == "false" { return .Val(.Bool(false)) }
+    if text == "null" { return .Val(.Null) }
+    .Op(text)
+}
+
+/// The next value or operator: arrays and dictionaries come whole.
+fn Scan.next(mut s: Scan, src: [u8]) -> Tok {
+    match s.token(src) {
+        .ArrOpen => .Val(s.array(src, 0)),
+        .DictOpen => .Val(s.dict(src, 0)),
+        .ArrClose => .Op("]"),
+        .DictClose => .Op(">>"),
+        .Val(v) => .Val(v.clone()),
+        .Op(o) => .Op(o.clone()),
+        .Eof => .Eof,
+    }
+}
+
+fn Scan.array(mut s: Scan, src: [u8], depth: u64) -> Val {
+    let out: Vec<Val> = []
+    loop {
+        match s.token(src) {
+            .Eof => break,
+            .ArrClose => break,
+            .ArrOpen => if depth < MAX_NESTING { out.push(s.array(src, depth + 1)) },
+            .DictOpen => if depth < MAX_NESTING { out.push(s.dict(src, depth + 1)) },
+            .Val(v) => if out.len() < MAX_ELEMENTS { out.push(v.clone()) },
+            _ => (),
+        }
+    }
+    .Arr(out)
+}
+
+fn Scan.dict(mut s: Scan, src: [u8], depth: u64) -> Val {
+    let out: Vec<(str, Val)> = []
+    let key: Option<str> = .None
+    loop {
+        let value: Val = .Null
+        match s.token(src) {
+            .Eof => break,
+            .DictClose => break,
+            .ArrOpen => if depth < MAX_NESTING { value = s.array(src, depth + 1) },
+            .DictOpen => if depth < MAX_NESTING { value = s.dict(src, depth + 1) },
+            .Val(v) => value = v.clone(),
+            _ => continue,
+        }
+        if key is .Some(k) {
+            if out.len() < MAX_ELEMENTS { out.push((k.clone(), move value)) }
+            key = .None
+        } else if value is .Name(n) {
+            key = .Some(n.clone())
+        }
+    }
+    .Dict(out)
+}

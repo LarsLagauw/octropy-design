@@ -1,0 +1,5 @@
+/// Out of a PDF its pages, as what frames are made of.
+Package {
+    name: "design.pdf"
+    deps: [Dep { name: "design.canvas" }, Dep { name: "pdf" }]
+}

@@ -1,0 +1,313 @@
+/// Writes the drawing of one page as SVG. Coordinates are those of the page as seen: points, `y` downward.
+namespace design.pdf
+
+/// A part of the page that drawing is kept to: a path, inside another such part.
+struct Clip {
+    path: str
+    even: bool
+    parent: u64
+    /// When this one and all around it are straight boxes: what is left of them.
+    boxed: bool
+    area: Box4
+    written: bool
+}
+
+@derive(Copy)
+struct Box4 {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// What an element stands inside of.
+@derive(Copy, Eq)
+struct Wrap {
+    clip: u64
+    mask: u64
+    blend: u64
+}
+
+struct Layer {
+    out: str
+    open: Wrap
+}
+
+struct Svg {
+    defs: str
+    layers: Vec<Layer>
+    clips: Vec<Clip>
+    next: u64
+    /// Bytes written; a page does not grow past a bound.
+    size: u64
+    wide: f64
+    high: f64
+}
+
+const MOST_SVG: u64 = 50_000_000
+
+fn Box4.empty() -> Box4 {
+    Box4 { x0: 1.0e30, y0: 1.0e30, x1: -1.0e30, y1: -1.0e30 }
+}
+
+fn Box4.add(mut b: Box4, x: f64, y: f64) {
+    if x < b.x0 { b.x0 = x }
+    if x > b.x1 { b.x1 = x }
+    if y < b.y0 { b.y0 = y }
+    if y > b.y1 { b.y1 = y }
+}
+
+fn Box4.meet(a: Box4, b: Box4) -> Box4 {
+    Box4 { x0: std.f64.max(a.x0, b.x0), y0: std.f64.max(a.y0, b.y0), x1: std.f64.min(a.x1, b.x1), y1: std.f64.min(a.y1, b.y1) }
+}
+
+fn Box4.holds(a: Box4, b: Box4) -> bool {
+    b.x0 >= a.x0 - 0.01 && b.y0 >= a.y0 - 0.01 && b.x1 <= a.x1 + 0.01 && b.y1 <= a.y1 + 0.01
+}
+
+fn box_of(cmds: Vec<Cmd>) -> Box4 {
+    let b = Box4.empty()
+    for c in cmds {
+        match c {
+            .M(x, y) => b.add(x, y),
+            .L(x, y) => b.add(x, y),
+            .Q(a, c2, x, y) => {
+                b.add(a, c2)
+                b.add(x, y)
+            },
+            .C(a, c2, d, e, x, y) => {
+                b.add(a, c2)
+                b.add(d, e)
+                b.add(x, y)
+            },
+            .Z => (),
+        }
+    }
+    b
+}
+
+/// A number with at most three places.
+fn short(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    let x: f64 = if v > 1.0e9 { 1.0e9 } else if v < -1.0e9 { -1.0e9 } else { v }
+    let n = (x.abs() * 1000.0 + 0.5).floor().to_u64()
+    let out = ""
+    if x < 0.0 && n > 0 { out.push("-") }
+    out.push_u64(n / 1000)
+    let rest = n % 1000
+    if rest > 0 {
+        out.push(".")
+        if rest < 100 { out.push("0") }
+        if rest < 10 { out.push("0") }
+        while rest % 10 == 0 { rest /= 10 }
+        out.push_u64(rest)
+    }
+    out
+}
+
+fn path_text(cmds: Vec<Cmd>) -> str {
+    let out = ""
+    for c in cmds {
+        if out.len() > 0 { out.push(" ") }
+        match c {
+            .M(x, y) => out.push("M${short(x)},${short(y)}"),
+            .L(x, y) => out.push("L${short(x)},${short(y)}"),
+            .Q(a, b, x, y) => out.push("Q${short(a)},${short(b)} ${short(x)},${short(y)}"),
+            .C(a, b, c2, d, x, y) => out.push("C${short(a)},${short(b)} ${short(c2)},${short(d)} ${short(x)},${short(y)}"),
+            .Z => out.push("Z"),
+        }
+    }
+    out
+}
+
+fn matrix_text(m: Mat) -> str {
+    "matrix(${fine(m.a)} ${fine(m.b)} ${fine(m.c)} ${fine(m.d)} ${short(m.e)} ${short(m.f)})"
+}
+
+/// The same with six places, for the parts of a matrix that multiply.
+fn fine(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    let x: f64 = if v > 1.0e9 { 1.0e9 } else if v < -1.0e9 { -1.0e9 } else { v }
+    let n = (x.abs() * 1000000.0 + 0.5).floor().to_u64()
+    let out = ""
+    if x < 0.0 && n > 0 { out.push("-") }
+    out.push_u64(n / 1000000)
+    let rest = n % 1000000
+    if rest > 0 {
+        out.push(".")
+        let place: u64 = 100000
+        while place > rest {
+            out.push("0")
+            place /= 10
+        }
+        while rest % 10 == 0 { rest /= 10 }
+        out.push_u64(rest)
+    }
+    out
+}
+
+fn blend_name(blend: u64) -> str {
+    match blend {
+        1 => "multiply",
+        2 => "screen",
+        3 => "overlay",
+        4 => "darken",
+        5 => "lighten",
+        6 => "color-dodge",
+        7 => "color-burn",
+        8 => "hard-light",
+        9 => "soft-light",
+        10 => "difference",
+        11 => "exclusion",
+        12 => "hue",
+        13 => "saturation",
+        14 => "color",
+        15 => "luminosity",
+        _ => "normal",
+    }
+}
+
+fn blend_number(name: str) -> u64 {
+    match name {
+        "Multiply" => 1,
+        "Screen" => 2,
+        "Overlay" => 3,
+        "Darken" => 4,
+        "Lighten" => 5,
+        "ColorDodge" => 6,
+        "ColorBurn" => 7,
+        "HardLight" => 8,
+        "SoftLight" => 9,
+        "Difference" => 10,
+        "Exclusion" => 11,
+        "Hue" => 12,
+        "Saturation" => 13,
+        "Color" => 14,
+        "Luminosity" => 15,
+        _ => 0,
+    }
+}
+
+fn Svg.new(wide: f64, high: f64) -> Svg {
+    let whole = Clip { path: "", even: false, parent: 0, boxed: true, area: Box4 { x0: -0.5, y0: -0.5, x1: wide + 0.5, y1: high + 0.5 }, written: true }
+    Svg { defs: "", layers: [Layer { out: "", open: Wrap { clip: 0, mask: 0, blend: 0 } }], clips: [whole], next: 0, size: 0, wide, high }
+}
+
+fn Svg.id(mut s: Svg) -> u64 {
+    s.next += 1
+    s.next
+}
+
+fn Svg.full(s: Svg) -> bool {
+    s.size > MOST_SVG
+}
+
+fn Svg.define(mut s: Svg, text: str) {
+    if s.full() { return }
+    s.size += text.len()
+    s.defs.push(text)
+}
+
+/// A part of `parent` kept to `cmds` (in page coordinates).
+fn Svg.clip(mut s: Svg, parent: u64, cmds: Vec<Cmd>, even: bool, straight: bool) -> u64 {
+    if s.clips.len() > 6000 { return parent }
+    let area = box_of(cmds)
+    let outer = s.clips[parent].area
+    let boxed = straight && s.clips[parent].boxed
+    let meet = outer.meet(area)
+    // A box that holds all that is left anyway changes nothing.
+    if straight && area.holds(outer) { return parent }
+    s.clips.push(Clip { path: path_text(cmds), even, parent, boxed, area: meet, written: false })
+    s.clips.len() - 1
+}
+
+/// A clip that stands by itself, for a drawing with coordinates of its own.
+fn Svg.root(mut s: Svg, cmds: Vec<Cmd>, area: Box4) -> u64 {
+    if s.clips.len() > 6000 { return 0 }
+    s.clips.push(Clip { path: path_text(cmds), even: false, parent: 0, boxed: true, area, written: false })
+    s.clips.len() - 1
+}
+
+fn Svg.write_clip(mut s: Svg, at: u64) {
+    if at == 0 || s.clips[at].written { return }
+    let parent = s.clips[at].parent
+    s.write_clip(parent)
+    s.clips[at].written = true
+    let out = "<clipPath id=\"c$at\""
+    if parent != 0 { out.push(" clip-path=\"url(#c$parent)\"") }
+    out.push("><path d=\"")
+    out.push(s.clips[at].path)
+    out.push("\"")
+    if s.clips[at].even { out.push(" clip-rule=\"evenodd\"") }
+    out.push("/></clipPath>")
+    s.define(out)
+}
+
+/// The clip an element with these bounds needs: none when it lies inside straight boxes anyway, `.None` when
+/// nothing of it would be seen.
+fn Svg.needs(s: Svg, clip: u64, bounds: Box4) -> Option<u64> {
+    let area = s.clips[clip].area
+    let seen = area.meet(bounds)
+    if seen.x1 < seen.x0 - 0.01 || seen.y1 < seen.y0 - 0.01 { return .None }
+    if s.clips[clip].boxed && area.holds(bounds) { return .Some(0) }
+    .Some(clip)
+}
+
+fn Svg.close(mut s: Svg) {
+    let at = s.layers.len() - 1
+    let open = s.layers[at].open
+    if open.clip != 0 || open.mask != 0 || open.blend != 0 {
+        s.layers[at].out.push("</g>")
+        s.layers[at].open = Wrap { clip: 0, mask: 0, blend: 0 }
+    }
+}
+
+/// Adds an element inside `wrap`; neighbours share their group, unless they blend with each other.
+fn Svg.put(mut s: Svg, element: str, wrap: Wrap) {
+    if s.full() { return }
+    s.write_clip(wrap.clip)
+    let at = s.layers.len() - 1
+    if s.layers[at].open != wrap || wrap.blend != 0 {
+        s.close()
+        if wrap.clip != 0 || wrap.mask != 0 || wrap.blend != 0 {
+            let out = "<g"
+            if wrap.clip != 0 { out.push(" clip-path=\"url(#c${wrap.clip})\"") }
+            if wrap.mask != 0 { out.push(" mask=\"url(#m${wrap.mask})\"") }
+            if wrap.blend != 0 { out.push(" style=\"mix-blend-mode:${blend_name(wrap.blend)}\"") }
+            out.push(">")
+            s.layers[at].out.push(out)
+            s.layers[at].open = wrap
+        }
+    }
+    s.size += element.len()
+    s.layers[at].out.push(element)
+}
+
+/// Begins a group of its own: what follows is collected until `end`.
+fn Svg.begin(mut s: Svg) {
+    s.layers.push(Layer { out: "", open: Wrap { clip: 0, mask: 0, blend: 0 } })
+}
+
+fn Svg.end(mut s: Svg) -> str {
+    if s.layers.len() < 2 { return "" }
+    s.close()
+    let got = try s.layers.pop()
+    match got {
+        .Ok(l) => l.out.clone(),
+        .Err(_) => "",
+    }
+}
+
+fn Svg.finish(mut s: Svg) -> str {
+    while s.layers.len() > 1 { let _ = s.end() }
+    s.close()
+    let out = "<svg viewBox=\"0 0 ${short(s.wide)} ${short(s.high)}\" width=\"${short(s.wide)}\" height=\"${short(s.high)}\" xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">"
+    out.push(s.layers[0].out)
+    if s.defs.len() > 0 {
+        out.push("<defs>")
+        out.push(s.defs)
+        out.push("</defs>")
+    }
+    out.push("</svg>")
+    out
+}

@@ -1,0 +1,348 @@
+namespace design.canvas
+
+/// A list of things to do, from JSON in which "%a", "%b", "%c", "%d" stand for these words.
+fn things(json: str, a: str, b: str, c: str, d: str) -> Vec<std.json.Value> {
+    let filled = json.replace("%a", a).replace("%b", b).replace("%c", c).replace("%d", d)
+    let parsed = try std.json.Value.parse(filled)
+    let out: Vec<std.json.Value> = []
+    if parsed is .Ok(v) && v is .List { items } {
+        for i in 0..items.len() { out.push(items[i].clone()) }
+    }
+    assert out.len() > 0
+    out
+}
+
+/// What the `i`th thing made.
+fn made(result: std.json.Value, i: u64) -> str {
+    let list = result.get_view("made")
+    let .Some(l) = list else { return "" }
+    let at = l.at_view(i)
+    let .Some(v) = at else { return "" }
+    v.as_str() ?? ""
+}
+
+fn id(text: str) -> Id {
+    Id.parse(text) ?? Id { peer: 0, counter: 0 }
+}
+
+priv fn html(c: Canvas, frame: str) -> str {
+    c.html(id(frame), false)
+}
+
+priv fn done_of(result: std.json.Value) -> bool {
+    let v = result.get_view("done")
+    let .Some(d) = v else { return false }
+    d.as_bool() ?? false
+}
+
+fn path_in(json: std.json.Value, path: str) -> std.json.Value {
+    let at = json.clone()
+    for key in path.split(".") {
+        let n: Option<u64> = try std.num.parse_u64(key)
+        let next: std.json.Value = .Null
+        if n is .Some(i) {
+            let got = at.at_view(i)
+            if got is .Some(v) { next = v.to_owned() }
+        } else {
+            let got = at.get_view(key)
+            if got is .Some(v) { next = v.to_owned() }
+        }
+        at = next
+    }
+    at
+}
+
+priv fn contains(s: str, what: str) -> bool {
+    s.contains(what)
+}
+
+/// A new canvas in this folder, and its first page.
+priv fn a_canvas(folder: str, name: str) -> (Canvas, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let c = Canvas.open("$folder/$name.design")?
+    let page = c.top("page")
+    (c, "$page")
+}
+
+/// A step that fails at its very first thing takes nothing back, and leaves nothing to undo or redo.
+priv fn what_fails(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (c, page) = a_canvas(folder, "fails")?
+    let r = c.edit(things(r#"[["frame","%a",{"name":"A"},"<body><p>one</p></body>"]]"#, page, "", "", ""), "me")?
+    let f = made(r, 0)
+    let _ = c.edit(things(r#"[["set","%a",{"x":40}]]"#, f, "", "", ""), "me")?
+    let bad: Vec<(str, str)> = [(r#"[["set","body",{"x":1}]]"#, "me"), (r#"[["set","%a",{"x":99}],["bin","9@9"]]"#, "claude"), (r#"[["add","%a#body",null,"<b>x</b>"],["bin","9@9"]]"#, "me")]
+    for case in bad {
+        let got = try c.edit(things(case.0, f, "", "", ""), case.1)
+        assert got is .Err(_)
+        assert c.number(id(f), "x") is .Some(x) && x == 40.0
+        assert !contains(html(c, f), "<b>")
+    }
+    let again = c.undo(true)?
+    assert !done_of(again)
+    let back = c.undo(false)?
+    assert done_of(back)
+    assert c.number(id(f), "x") is .None
+}
+
+test "what fails takes nothing along" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("canvas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try what_fails(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+/// HTML that goes out to be changed and comes back leaves copies of components what they are, with their settings.
+priv fn copies_survive(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (c, page) = a_canvas(folder, "source")?
+    let r = c.edit(things(r##"[["frame","%a",{"name":"A"},"<body><h1>Title</h1></body>"],["add","=0#body",null,"<button data-o-component=\"Pill\" data-o-props='[{\"name\":\"Label\",\"type\":\"text\",\"default\":\"Go\"}]'><span data-o-bind=\"text:Label\">Go</span></button>"],["part","=0#body","#use",{}],["frame","%a",{"name":"B"},"<body></body>"]]"##, page, "", "", ""), "me")?
+    let f = made(r, 0)
+    let main = made(r, 1)
+    let copy = made(r, 2)
+    let other = made(r, 3)
+    let _ = c.edit(things(r##"[["set","%a",{"of":"%b","p:Label":"Buy","$color":"red"}]]"##, copy, main, "", ""), "me")?
+    let versions = c.versions(id(f), 9)?
+    let first = member(versions[0], "v") ?? ""
+    let source = c.source(id(f))
+    assert contains(source, "data-o-copy=\"$main\"")
+    assert source.split("data-o=").len() == 3
+    // One word changed: the copy is still that copy.
+    let _ = c.rewrite(id(f), source.replace("Title", "Other"), "claude")?
+    assert c.get(id(copy), "p:Label") is .Some(l) && l == "Buy"
+    assert c.frame_of(id(copy)) is .Some(x) && x == id(f)
+    assert contains(html(c, f), ">Buy<")
+    assert contains(html(c, f), "Other")
+    // Something inside the copy: that is said, not silently lost.
+    let sold = try c.rewrite(id(f), source.replace(">Buy<", ">Sell<"), "claude")
+    assert sold is .Err(e) && contains(e.why, "Pill")
+    // In another frame: a second copy with the same settings; the first stays where it is.
+    let fill: Vec<std.json.Value> = []
+    let one: Vec<std.json.Value> = []
+    one.push(text("fill"))
+    one.push(text(other))
+    one.push(text(source.replace("data-o-component=\"Pill\"", "")))
+    fill.push(list(one))
+    let _ = c.edit(fill, "me")?
+    assert c.frame_of(id(copy)) is .Some(x) && x == id(f)
+    assert contains(html(c, f), ">Buy<")
+    assert contains(html(c, other), ">Buy<")
+    let comps = c.components()
+    assert path_in(comps, "0.used").as_u64() is .Some(n) && n == 2
+    // Taken out and changed, and then back as it was.
+    let _ = c.edit(things(r#"[["set","%a",{"p:Label":"Later"}],["bin","%a"]]"#, copy, "", "", ""), "me")?
+    let _ = c.edit(things(r#"[["back","%a","%b"]]"#, f, first, "", ""), "me")?
+    assert c.get(id(copy), "p:Label") is .Some(l) && l == "Buy"
+    assert c.frame_of(id(copy)) is .Some(x) && x == id(f)
+    assert contains(html(c, f), ">Buy<")
+    assert contains(html(c, f), "Title")
+    // In a canvas without that component it is what it looks like.
+    let (d, second) = a_canvas(folder, "source2")?
+    let frame: Vec<std.json.Value> = []
+    let thing: Vec<std.json.Value> = []
+    thing.push(text("frame"))
+    thing.push(text(second))
+    thing.push(path_in(things(r#"[[{"name":"C"}]]"#, "", "", "", "")[0], "0"))
+    thing.push(text(source))
+    frame.push(list(thing))
+    let made_there = d.edit(frame, "me")?
+    let g = made(made_there, 0)
+    assert contains(html(d, g), "Buy")
+    assert !contains(html(d, g), "data-o-copy")
+}
+
+test "copies survive html" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("canvas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try copies_survive(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+/// The test frames go into a file and come out of it again after opening: the same every time, with every picture
+/// and font in it.
+priv fn frames_survive(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (a, _) = a_canvas(folder, "survive")?
+    a.take_in("../spikes/frames")?
+    let b = Canvas.open(a.path)?
+    assert path_in(a.outline(), "pages") == path_in(b.outline(), "pages")
+    let page = b.top("page")
+    let frames = b.all(.Some(page), "frame")
+    assert frames.len() == 10
+    let assets: u64 = 0
+    for f in frames {
+        let shown = b.html(f, false)
+        assert shown == a.html(f, false)
+        let again = b.doc.frame(page, "again", shown)
+        assert b.html(again, false) == shown
+        assert !contains(shown, ";base64,")
+        let pieces = shown.split("asset:")
+        for i in 1..pieces.len() {
+            let got = b.asset(pieces[i][..64].clone())
+            assert got is .Some(x) && contains(x.0, "/") && x.1.len() > 1000
+            assets += 1
+        }
+        // Giving a frame its own HTML back changes nothing at all.
+        b.save()?
+        let before = b.version()
+        let fill: Vec<std.json.Value> = []
+        let one: Vec<std.json.Value> = []
+        one.push(text("fill"))
+        one.push(text("$f"))
+        one.push(text(b.html(f, true)))
+        fill.push(list(one))
+        let _ = b.edit(fill, "me")?
+        assert before.same(b.version())
+    }
+    assert assets >= 8
+}
+
+test "frames survive the file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("canvas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try frames_survive(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+/// Everything that can be done can be undone and done again, and the screen hears exactly what changed.
+priv fn step_and_back(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (c, page) = a_canvas(folder, "step")?
+    let r = c.edit(things(r#"[["frame","%a",{"x":1,"w":100},"<!DOCTYPE html><html><head><style>.a{color:red;margin:0}</style></head><body><p class=\"a\">one</p><p>two <b>bold</b></p></body></html>"]]"#, page, "", "", ""), "me")?
+    let f = made(r, 0)
+    assert path_in(r, "changed.outline.pages.0.frames.0.x").as_f64() is .Some(x) && x == 1.0
+    let first = html(c, f)
+    let shown = c.html(id(f), true).split("data-o=\"")
+    let ids: Vec<str> = []
+    for i in 1..shown.len() {
+        let end = shown[i].find("\"") catch { NotFound {} => 0 }
+        ids.push(shown[i][..end].clone())
+    }
+    assert ids.len() == 7
+    let style = ids[2].clone()
+    let body = ids[3].clone()
+    let one = ids[4].clone()
+    let two = ids[5].clone()
+    let bold = ids[6].clone()
+    let steps: Vec<Vec<std.json.Value>> = []
+    steps.push(things(r##"[["set","%a",{"$color":"blue","$left":"3px","@title":"x"}]]"##, one, "", "", ""))
+    steps.push(things(r##"[["set","%a",{"$color":null,"@class":null}],["set","%b",{"x":5}]]"##, one, f, "", ""))
+    steps.push(things(r#"[["add","%a",1,"<div style='left:1px'>new<i>est</i></div>"],["move","%b","=0",0]]"#, body, two, "", ""))
+    steps.push(things(r#"[["copy","%a","%b",null],["bin","%a"]]"#, one, body, "", ""))
+    steps.push(things(r#"[["fill","%a","two <b>bolder</b> <u>x</u>"]]"#, two, "", "", ""))
+    steps.push(things(r#"[["add","%a",0,"<p>x</p>"],["become","=0","<h1>head</h1>"]]"#, body, "", "", ""))
+    steps.push(things(r#"[["fill","%a",".a{color:green;margin:0}.b{top:0}"]]"#, style, "", "", ""))
+    let states: Vec<str> = []
+    states.push(first)
+    for i in 0..steps.len() {
+        let r = c.edit(steps[i], "me")?
+        let frame = path_in(r, "changed.frames.$f")
+        let reload = path_in(r, "changed.reload.0")
+        assert !frame.is_null() || !reload.is_null()
+        states.push(html(c, f))
+    }
+    assert contains(states[4], "two")
+    assert contains(states[5], "<b>bolder</b> <u>x</u>")
+    assert contains(html(c, f), ".a{color:green;margin:0}\n.b{top:0}")
+    for j in 1..states.len() {
+        let r = c.undo(false)?
+        assert done_of(r)
+        assert html(c, f) == states[states.len() - 1 - j]
+    }
+    for i in 1..states.len() {
+        let _ = c.undo(true)?
+        assert html(c, f) == states[i]
+    }
+    // A change of text says only that; a change of style only the style.
+    let r = c.edit(things(r##"[["set","%a",{"$color":"red"}]]"##, bold, "", "", ""), "me")?
+    assert std.json.encode(path_in(r, "changed.frames.$f")) == "[{\"id\":\"$bold\",\"style\":\"color:red\"}]"
+    // A step that cannot be done leaves nothing behind. What an agent did is not undone.
+    let before = html(c, f)
+    let failed_step = try c.edit(things(r##"[["set","%a",{"$color":"pink"}],["bin","9@9"]]"##, bold, "", "", ""), "me")
+    assert failed_step is .Err(_)
+    assert html(c, f) == before
+    let _ = c.edit(things(r##"[["set","%a",{"$color":"gray"}]]"##, body, "", "", ""), "claude")?
+    let _ = c.undo(false)?
+    assert contains(html(c, f), "<body style=\"color:gray\">")
+    assert !contains(html(c, f), "color:red\"")
+    let again = Canvas.open(c.path)?
+    assert html(again, f) == html(c, f)
+}
+
+test "a step and back" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("canvas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try step_and_back(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+priv fn body_of(c: Canvas, frame: str) -> str {
+    let shown = c.html(id(frame), true).split("<body data-o=\"")
+    if shown.len() < 2 { return "" }
+    let end = shown[1].find("\"") catch { NotFound {} => 0 }
+    shown[1][..end].clone()
+}
+
+/// A copy follows its component, except in what is its own.
+priv fn copies_follow(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (c, page) = a_canvas(folder, "copies")?
+    let r = c.edit(things(r#"[["frame","%a",{},"<body></body>"],["frame","%a",{},"<body></body>"]]"#, page, "", "", ""), "me")?
+    let f = made(r, 0)
+    let g = made(r, 1)
+    let a = body_of(c, f)
+    let b = body_of(c, g)
+    let button = "<button data-o-component='Button' style='color:red' data-o-props='[{\"name\":\"label\",\"type\":\"text\",\"default\":\"Go\"},{\"name\":\"big\",\"type\":\"bool\",\"default\":false}]'><b data-o-bind='text:label'>x</b><i data-o-if='big'>BIG</i><span data-o-slot='icon'>*</span></button>"
+    let add: Vec<std.json.Value> = []
+    let adding: Vec<std.json.Value> = []
+    adding.push(text("add"))
+    adding.push(text(a))
+    adding.push(.Null)
+    adding.push(text(button))
+    add.push(list(adding))
+    add.push(things(r##"[["part","%a","#use",{"of":""}]]"##, b, "", "", "")[0].clone())
+    let r2 = c.edit(add, "me")?
+    let main = made(r2, 0)
+    let copy = made(r2, 1)
+    let _ = c.edit(things(r#"[["set","%a",{"of":"%b"}]]"#, copy, main, "", ""), "me")?
+    assert contains(html(c, g), "<button style=\"color:red\"><b data-o-bind=\"text:label\">Go</b><span data-o-slot=\"icon\">*</span></button>")
+    let bold = "${c.children(id(main))[0]}"
+    let _ = c.edit(things(r##"[["set","%a/%b",{"$color":"blue"}],["set","%a",{"p:label":"Stop","p:big":"true","$left":"9px"}],["add","%a",null,"<em slot='icon'>!</em>"]]"##, copy, bold, "", ""), "me")?
+    let r3 = c.edit(things(r##"[["set","%a",{"$color":"green"}],["set","%b",{"$color":"gray","$top":"0"}]]"##, main, bold, "", ""), "me")?
+    assert path_in(r3, "changed.frames.$g.0.id").as_str() is .Some(x) && x == copy
+    let shown = html(c, g)
+    assert contains(shown, "<button style=\"color:green;left:9px\">")
+    assert contains(shown, "style=\"top:0;color:blue\">Stop</b><i data-o-if=\"big\">BIG</i>")
+    assert contains(shown, "<em slot=\"icon\">!</em>")
+    // Its component thrown away: the copy stays as it was.
+    let _ = c.edit(things(r#"[["bin","%a"]]"#, main, "", "", ""), "me")?
+    assert html(c, g) == shown
+}
+
+test "copies follow" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("canvas")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try copies_follow(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+priv fn is_bytes(got: Option<Vec<u8>>, want: str) -> bool {
+    got is .Some(v) && v == std.bytes.of_str(want)
+}
+
+test "base64 as everybody writes it" {
+    assert is_bytes(base64("SGVsbG8="), "Hello")
+    assert is_bytes(base64("SGVsbG8h"), "Hello!")
+    assert is_bytes(base64("SGk="), "Hi")
+    assert base64("a b") is .None
+    assert to_base64(std.bytes.of_str("Hello")) == "SGVsbG8="
+}

@@ -1,11 +1,16 @@
 #!/bin/bash
 # Makes target/apps/Octropy-Design-linux-x86_64.deb and the same as a .tar.gz with an install.sh, for other kinds of Linux.
-# OCTROPY=<folder with octropy-node and version.json> brings that along.
+# OCTROPY=<folder with octropy-node and version.json> brings that along. OUT=<folder> puts them elsewhere.
+# Needs Blood 0.0.28, clang 19 and the headers of GTK 3 and WebKitGTK 4.1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1) arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-mkdir -p target/apps; work=$(mktemp -d); out=$PWD/target/apps name=Octropy-Design-linux-$(uname -m)
+# Debian's own clang is too old for what the program's files are put into it with.
+if [ -d /usr/lib/llvm-19/bin ]; then export BLOOD_LLVM_BIN=${BLOOD_LLVM_BIN:-/usr/lib/llvm-19/bin}; fi
+# For any 64-bit Intel or AMD: Blood by itself builds for processors of 2013 and later.
+export BLOOD_CPU=x86-64
+(cd blood && blood build app --release -o ../target/release/design)
+version=$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' blood/app/package.blood | head -1) arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+out=${OUT:-$PWD/target/apps}; mkdir -p "$out"; out=$(cd "$out" && pwd); work=$(mktemp -d) name=Octropy-Design-linux-$(uname -m)
 root=$work/octropy-design-$version
 mkdir -p "$root"/usr/bin "$root"/usr/share/{applications,mime/packages,octropy-design,doc/octropy-design,icons/hicolor/scalable/apps}
 cp target/release/design "$root/usr/bin/octropy-design"

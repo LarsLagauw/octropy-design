@@ -1,0 +1,291 @@
+/// What the Mac layer asks of the system: Objective-C messages, the Objective-C runtime, and the main queue.
+namespace design.host
+
+/// Any Objective-C object, class or selector.
+@derive(Copy, Eq)
+@repr(transparent)
+pub struct Obj { priv raw: u64 }
+
+/// The addresses of the functions of ours that the system calls, for the classes made in `classes`.
+pub extern service Imps {
+    @c_symbol("design_start_task") fn start_task() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_stop_task") fn stop_task() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_message") fn message() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_loaded") fn loaded() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_policy") fn policy() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_upload") fn upload() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_should_close") fn should_close() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> bool>
+    @c_symbol("design_launched") fn launched() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @c_symbol("design_open_urls") fn open_urls() -> std.ffi.CFn<fn(Obj, Obj, Obj, Obj) -> ()>
+    @c_symbol("design_menu") fn menu() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @c_symbol("design_about") fn about() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @c_symbol("design_draw") fn draw() -> std.ffi.CFn<fn(Obj, Obj, move objc.CgRect) -> ()>
+    @c_symbol("design_key") fn key() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> ()>
+    @c_symbol("design_first_mouse") fn first_mouse() -> std.ffi.CFn<fn(Obj, Obj, Obj) -> bool>
+}
+
+/// The main queue of the system, and what watches a file number there.
+pub extern service Gcd {
+    @c_symbol("_dispatch_main_q") fn main_queue() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_read") fn can_read() -> std.ffi.Ptr<u8>
+    @c_symbol("_dispatch_source_type_write") fn can_write() -> std.ffi.Ptr<u8>
+    /// The program's own: called with the list of events whenever something waits.
+    @c_symbol("design_pump") fn pump() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("design_watched") fn watched() -> std.ffi.CFn<fn(u64) -> ()>
+    @c_symbol("design_timed") fn timed() -> std.ffi.CFn<fn(u64) -> ()>
+    /// The program's own too: work for another thread.
+    @c_symbol("design_work") fn work() -> std.ffi.CFn<fn(u64) -> ()>
+    fn global_queue(quality: i64, flags: u64) -> std.ffi.Ptr<u8> = "dispatch_get_global_queue"
+    fn async_f(queue: std.ffi.Ptr<u8>, ctx: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_async_f"
+    fn time(start: u64, nanos: i64) -> u64 = "dispatch_time"
+    fn after_f(when: u64, queue: std.ffi.Ptr<u8>, ctx: u64, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_after_f"
+    fn source_create(kind: std.ffi.Ptr<u8>, handle: u64, mask: u64, queue: std.ffi.Ptr<u8>) -> Obj = "dispatch_source_create"
+    fn set_context(source: Obj, ctx: u64) = "dispatch_set_context"
+    fn set_handler(source: Obj, work: std.ffi.CFn<fn(u64) -> ()>) = "dispatch_source_set_event_handler_f"
+    fn resume(source: Obj) = "dispatch_resume"
+    fn cancel(source: Obj) = "dispatch_source_cancel"
+    fn release_source(source: Obj) = "dispatch_release"
+}
+
+pub extern service Rt {
+    fn sel(name: std.ffi.CStr) -> Obj = "sel_registerName"
+    fn class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
+    fn new_class(superclass: Obj, name: std.ffi.CStr, extra: u64) -> Option<Obj> = "objc_allocateClassPair"
+    fn register_class(cls: Obj) = "objc_registerClassPair"
+    fn add_method(cls: Obj, sel: Obj, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn associate(o: Obj, key: Obj, value: Obj, policy: u64) = "objc_setAssociatedObject"
+    fn associated(o: Obj, key: Obj) -> Option<Obj> = "objc_getAssociatedObject"
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush"
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop"
+}
+
+/// Blocks of the system that are called from here: their function stands in them.
+pub extern service Called {
+    @indirect fn decide(fp: u64, block: Obj, policy: i64)
+    @indirect fn give(fp: u64, block: Obj, urls: Option<Obj>)
+}
+
+pub extern service Cocoa {
+    // ---- any object ----
+    @objc("alloc") fn alloc(cls: Obj) -> Obj
+    @objc("init") fn init(o: Obj) -> Obj
+    @objc("new") fn make(cls: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+    @objc("autorelease") fn autorelease(o: Obj) -> Obj
+    @objc("description") fn description(o: Obj) -> Obj
+    @objc("setValue:forKey:") fn set_value(o: Obj, v: Obj, k: Obj)
+    @objc("setDelegate:") fn set_delegate(o: Obj, d: Option<Obj>)
+    @objc("count") fn count(a: Obj) -> u64
+    @objc("objectAtIndex:") fn at(a: Obj, i: u64) -> Obj
+
+    // ---- strings, numbers, data, urls ----
+    @objc_class("NSString") fn NSString() -> Obj
+    @objc_class("NSNumber") fn NSNumber() -> Obj
+    @objc_class("NSData") fn NSData() -> Obj
+    @objc_class("NSArray") fn NSArray() -> Obj
+    @objc_class("NSMutableArray") fn NSMutableArray() -> Obj
+    @objc_class("NSDictionary") fn NSDictionary() -> Obj
+    @objc_class("NSMutableDictionary") fn NSMutableDictionary() -> Obj
+    @objc_class("NSURL") fn NSURL() -> Obj
+    @objc_class("NSJSONSerialization") fn NSJSONSerialization() -> Obj
+    @objc("initWithBytes:length:encoding:") fn init_bytes(o: Obj, b: [u8], encoding: u64) -> Option<Obj>
+    @objc("UTF8String") fn utf8(o: Obj) -> Option<str>
+    @objc("numberWithBool:") fn number_bool(cls: Obj, v: bool) -> Obj
+    @objc("numberWithInteger:") fn number_int(cls: Obj, v: i64) -> Obj
+    @objc("numberWithDouble:") fn number_f64(cls: Obj, v: f64) -> Obj
+    @objc("numberWithUnsignedLongLong:") fn number_u64(cls: Obj, v: u64) -> Obj
+    @objc("unsignedLongLongValue") fn u64_of(n: Obj) -> u64
+    @objc("dataWithBytes:length:") fn data_with(cls: Obj, b: [u8]) -> Obj
+    @objc("length") fn length(d: Obj) -> u64
+    @objc("getBytes:length:") fn get_bytes(d: Obj, mut out: [u8])
+    @objc("array") fn array(cls: Obj) -> Obj
+    @objc("addObject:") fn add_object(a: Obj, o: Obj)
+    @objc("dictionary") fn dictionary(cls: Obj) -> Obj
+    @objc("setObject:forKey:") fn set_object(d: Obj, v: Obj, k: Obj)
+    @objc("URLWithString:") fn url_with(cls: Obj, s: Obj) -> Option<Obj>
+    @objc("fileURLWithPath:") fn file_url(cls: Obj, path: Obj) -> Obj
+    @objc("absoluteString") fn absolute(url: Obj) -> Obj
+    @objc("isFileURL") fn is_file_url(url: Obj) -> bool
+    @objc("path") fn path(url: Obj) -> Option<Obj>
+    @objc("dataWithJSONObject:options:error:") fn json_data(cls: Obj, o: Obj, options: u64, error: Option<Obj>) -> Option<Obj>
+
+    // ---- the application and its windows ----
+    @objc_class("NSApplication") fn NSApplication() -> Obj
+    @objc_class("NSWindow") fn NSWindow() -> Obj
+    @objc_class("NSView") fn NSView() -> Obj
+    @objc_class("NSScreen") fn NSScreen() -> Obj
+    @objc_class("NSColor") fn NSColor() -> Obj
+    @objc_class("NSColorSpace") fn NSColorSpace() -> Obj
+    @objc_class("NSColorSampler") fn NSColorSampler() -> Obj
+    @objc_class("NSAppearance") fn NSAppearance() -> Obj
+    @objc_class("NSEvent") fn NSEvent() -> Obj
+    @objc_class("NSFileManager") fn NSFileManager() -> Obj
+    @objc_class("NSWorkspace") fn NSWorkspace() -> Obj
+    @objc("sharedWorkspace") fn shared_workspace(cls: Obj) -> Obj
+    @objc("openURL:") fn open_url(workspace: Obj, url: Obj) -> bool
+    @objc_class("NSOpenPanel") fn NSOpenPanel() -> Obj
+    @objc_class("NSSavePanel") fn NSSavePanel() -> Obj
+    @objc_class("NSBitmapImageRep") fn NSBitmapImageRep() -> Obj
+    @objc("sharedApplication") fn shared(cls: Obj) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @objc("run") fn run(app: Obj)
+    @objc("terminate:") fn terminate(app: Obj, sender: Option<Obj>)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, ignoring: bool)
+    @objc("setAppearance:") fn set_appearance(o: Obj, a: Option<Obj>)
+    @objc("appearanceNamed:") fn appearance_named(cls: Obj, name: Obj) -> Option<Obj>
+    @objc("currentEvent") fn current_event(app: Obj) -> Option<Obj>
+    @objc("mainMenu") fn main_menu(app: Obj) -> Option<Obj>
+    @objc("setMainMenu:") fn set_main_menu(app: Obj, menu: Obj)
+    @objc("setServicesMenu:") fn set_services_menu(app: Obj, menu: Obj)
+    @objc("orderFrontStandardAboutPanelWithOptions:") fn about_panel(app: Obj, options: Obj)
+
+    @objc("screens") fn screens(cls: Obj) -> Obj
+    @objc("frame") fn frame(o: Obj) -> objc.CgRect
+    @objc("bounds") fn bounds(o: Obj) -> objc.CgRect
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Obj, move rect: objc.CgRect, mask: u64, backing: u64, later: bool) -> Obj
+    @objc("setReleasedWhenClosed:") fn set_released_when_closed(w: Obj, v: bool)
+    @objc("setTitle:") fn set_title(o: Obj, title: Obj)
+    @objc("setAcceptsMouseMovedEvents:") fn set_accepts_moves(w: Obj, v: bool)
+    @objc("setTitlebarAppearsTransparent:") fn set_titlebar_transparent(w: Obj, v: bool)
+    @objc("setTitleVisibility:") fn set_title_visibility(w: Obj, v: i64)
+    @objc("setTitlebarSeparatorStyle:") fn set_separator(w: Obj, v: i64)
+    @objc("setLevel:") fn set_level(w: Obj, level: i64)
+    @objc("center") fn center(w: Obj)
+    @objc("setContentMinSize:") fn set_min_size(w: Obj, move size: objc.CgSize)
+    @objc("setBackgroundColor:") fn set_background(w: Obj, color: Obj)
+    @objc("setContentView:") fn set_content_view(w: Obj, v: Obj)
+    @objc("contentView") fn content_view(w: Obj) -> Obj
+    @objc("makeKeyAndOrderFront:") fn key_and_front(w: Obj, sender: Option<Obj>)
+    @objc("orderFront:") fn order_front(w: Obj, sender: Option<Obj>)
+    @objc("makeFirstResponder:") fn first_responder(w: Obj, v: Obj) -> bool
+    @objc("zoom:") fn zoom(w: Obj, sender: Option<Obj>)
+    @objc("miniaturize:") fn miniaturize(w: Obj, sender: Option<Obj>)
+    @objc("isMiniaturized") fn is_miniaturized(w: Obj) -> bool
+    @objc("deminiaturize:") fn deminiaturize(w: Obj, sender: Option<Obj>)
+    @objc("toggleFullScreen:") fn toggle_full_screen(w: Obj, sender: Option<Obj>)
+    @objc("performWindowDragWithEvent:") fn drag_window(w: Obj, event: Obj)
+    @objc("displayIfNeeded") fn display_if_needed(w: Obj)
+    @objc("standardWindowButton:") fn window_button(w: Obj, which: u64) -> Option<Obj>
+    @objc("backingScaleFactor") fn scale(w: Obj) -> f64
+    @objc("close") fn close_window(w: Obj)
+    @objc("window") fn window_of(v: Obj) -> Option<Obj>
+    @objc("superview") fn superview(v: Obj) -> Option<Obj>
+    @objc("setFrame:") fn set_frame(v: Obj, move rect: objc.CgRect)
+    @objc("setFrameOrigin:") fn set_origin(v: Obj, move at: objc.CgPoint)
+    @objc("initWithFrame:") fn init_frame(v: Obj, move rect: objc.CgRect) -> Obj
+    @objc("setAutoresizingMask:") fn set_autoresizing(v: Obj, mask: u64)
+    @objc("addSubview:") fn add_subview(v: Obj, sub: Obj)
+    @objc("setHidden:") fn set_hidden(v: Obj, v2: bool)
+    @objc("performKeyEquivalent:") fn key_equivalent(m: Obj, event: Obj) -> bool
+    @objc("mouseLocation") fn mouse_location(cls: Obj) -> objc.CgPoint
+    @objc("type") fn event_type(e: Obj) -> u64
+
+    // ---- colours and pictures ----
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn color(cls: Obj, r: f64, g: f64, b: f64, a: f64) -> Obj
+    @objc("sRGBColorSpace") fn srgb(cls: Obj) -> Obj
+    @objc("colorUsingColorSpace:") fn in_space(color: Obj, space: Obj) -> Option<Obj>
+    @objc("redComponent") fn red(color: Obj) -> f64
+    @objc("greenComponent") fn green(color: Obj) -> f64
+    @objc("blueComponent") fn blue(color: Obj) -> f64
+    @objc("showSamplerWithSelectionHandler:") fn show_sampler(s: Obj, done: objc.OnceBlock<fn(Option<Obj>) -> ()>)
+    @objc("TIFFRepresentation") fn tiff(image: Obj) -> Obj
+    @objc("imageRepWithData:") fn rep_with(cls: Obj, data: Obj) -> Option<Obj>
+    @objc("representationUsingType:properties:") fn represent(rep: Obj, kind: u64, props: Obj) -> Option<Obj>
+    @objc("trashItemAtURL:resultingItemURL:error:") fn trash_item(files: Obj, url: Obj, where_: Option<Obj>, error: Option<Obj>) -> bool
+    @objc("defaultManager") fn default_manager(cls: Obj) -> Obj
+    @objc("attributesOfItemAtPath:error:") fn attributes(files: Obj, path: Obj, error: Option<Obj>) -> Option<Obj>
+    @objc("objectForKey:") fn object_for(d: Obj, k: Obj) -> Option<Obj>
+    @objc("timeIntervalSince1970") fn since_1970(date: Obj) -> f64
+
+    // ---- menus ----
+    @objc_class("NSMenu") fn NSMenu() -> Obj
+    @objc_class("NSMenuItem") fn NSMenuItem() -> Obj
+    @objc("initWithTitle:") fn init_menu(o: Obj, title: Obj) -> Obj
+    @objc("initWithTitle:action:keyEquivalent:") fn init_item(o: Obj, title: Obj, action: Option<Obj>, key: Obj) -> Obj
+    @objc("separatorItem") fn separator(cls: Obj) -> Obj
+    @objc("setAutoenablesItems:") fn set_autoenables(m: Obj, v: bool)
+    @objc("addItem:") fn add_item(m: Obj, item: Obj)
+    @objc("setSubmenu:") fn set_submenu(item: Obj, m: Obj)
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+    @objc("setKeyEquivalentModifierMask:") fn set_modifiers(item: Obj, mask: u64)
+    @objc("setRepresentedObject:") fn set_represented(item: Obj, o: Obj)
+    @objc("representedObject") fn represented(item: Obj) -> Option<Obj>
+
+    // ---- the file panels ----
+    @objc("openPanel") fn open_panel(cls: Obj) -> Obj
+    @objc("savePanel") fn save_panel(cls: Obj) -> Obj
+    @objc("setCanChooseFiles:") fn set_choose_files(p: Obj, v: bool)
+    @objc("setCanChooseDirectories:") fn set_choose_folders(p: Obj, v: bool)
+    @objc("setAllowsMultipleSelection:") fn set_choose_many(p: Obj, v: bool)
+    @objc("setCanCreateDirectories:") fn set_can_create(p: Obj, v: bool)
+    @objc("setNameFieldStringValue:") fn set_name_field(p: Obj, name: Obj)
+    @objc("setAllowedFileTypes:") fn set_file_types(p: Obj, types: Obj)
+    @objc("beginSheetModalForWindow:completionHandler:") fn sheet(p: Obj, w: Obj, done: objc.OnceBlock<fn(i64) -> ()>)
+    @objc("runModal") fn run_modal(p: Obj) -> i64
+    @objc("URL") fn url(o: Obj) -> Option<Obj>
+    @objc("URLs") fn urls(p: Obj) -> Obj
+    @objc("allowsMultipleSelection") fn allows_many(params: Obj) -> bool
+    @objc("allowsDirectories") fn allows_folders(params: Obj) -> bool
+
+    // ---- the webview ----
+    @objc_class("WKWebViewConfiguration") fn WKWebViewConfiguration() -> Obj
+    @objc_class("WKWebsiteDataStore") fn WKWebsiteDataStore() -> Obj
+    @objc_class("WKPreferences") fn WKPreferences() -> Obj
+    @objc_class("WKUserScript") fn WKUserScript() -> Obj
+    @objc_class("WKSnapshotConfiguration") fn WKSnapshotConfiguration() -> Obj
+    @objc_class("WKPDFConfiguration") fn WKPDFConfiguration() -> Obj
+    @objc_class("NSHTTPURLResponse") fn NSHTTPURLResponse() -> Obj
+    @objc_class("NSURLRequest") fn NSURLRequest() -> Obj
+    @objc("preferences") fn preferences(config: Obj) -> Obj
+    @objc("setElementFullscreenEnabled:") fn set_element_fullscreen(prefs: Obj, v: bool)
+    @objc("setURLSchemeHandler:forURLScheme:") fn set_scheme(config: Obj, handler: Obj, scheme: Obj)
+    @objc("nonPersistentDataStore") fn throwaway_store(cls: Obj) -> Obj
+    @objc("setWebsiteDataStore:") fn set_store(config: Obj, store: Obj)
+    @objc("userContentController") fn contents(config: Obj) -> Obj
+    @objc("addScriptMessageHandler:name:") fn add_handler(c: Obj, handler: Obj, name: Obj)
+    @objc("initWithSource:injectionTime:forMainFrameOnly:") fn init_script(o: Obj, source: Obj, when_: i64, main_only: bool) -> Obj
+    @objc("addUserScript:") fn add_script(c: Obj, script: Obj)
+    @objc("initWithFrame:configuration:") fn init_webview(o: Obj, move rect: objc.CgRect, config: Obj) -> Obj
+    @objc("configuration") fn configuration(v: Obj) -> Obj
+    @objc("setUnderPageBackgroundColor:") fn set_under_page(v: Obj, color: Obj)
+    @objc("setPageZoom:") fn set_page_zoom(v: Obj, zoom: f64)
+    @objc("setNavigationDelegate:") fn set_navigation(v: Obj, d: Option<Obj>)
+    @objc("setUIDelegate:") fn set_ui(v: Obj, d: Option<Obj>)
+    @objc("_internalDebugFeatures") fn debug_features(cls: Obj) -> Option<Obj>
+    @objc("key") fn key_of(feature: Obj) -> Obj
+    @objc("_setEnabled:forInternalDebugFeature:") fn set_feature(prefs: Obj, v: bool, feature: Obj)
+    @objc("_setWindowOcclusionDetectionEnabled:") fn set_occlusion(v: Obj, on: bool)
+    @objc("requestWithURL:") fn request_with(cls: Obj, url: Obj) -> Obj
+    @objc("loadRequest:") fn load(v: Obj, request: Obj) -> Option<Obj>
+    @objc("evaluateJavaScript:completionHandler:") fn evaluate(v: Obj, script: Obj, none: Option<Obj>)
+    @objc("evaluateJavaScript:completionHandler:") fn evaluate_then(v: Obj, script: Obj, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("takeSnapshotWithConfiguration:completionHandler:") fn take_snapshot(v: Obj, config: Obj, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("createPDFWithConfiguration:completionHandler:") fn create_pdf(v: Obj, config: Obj, done: objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("setRect:") fn set_rect(config: Obj, move rect: objc.CgRect)
+    @objc("setSnapshotWidth:") fn set_snapshot_width(config: Obj, width: Obj)
+    @objc("setAllowTransparentBackground:") fn set_transparent(config: Obj, v: bool)
+
+    // ---- a request and its answer ----
+    @objc("request") fn request(task: Obj) -> Obj
+    @objc("URL") fn request_url(request: Obj) -> Obj
+    @objc("valueForHTTPHeaderField:") fn header(request: Obj, name: Obj) -> Option<Obj>
+    @objc("HTTPBody") fn body(request: Obj) -> Option<Obj>
+    @objc("HTTPBodyStream") fn body_stream(request: Obj) -> Option<Obj>
+    @objc("open") fn open_stream(s: Obj)
+    @objc("close") fn close_stream(s: Obj)
+    @objc("hasBytesAvailable") fn has_bytes(s: Obj) -> bool
+    @objc("read:maxLength:") fn read_stream(s: Obj, mut into: [u8]) -> i64
+    @objc("initWithURL:statusCode:HTTPVersion:headerFields:") fn init_response(o: Obj, url: Obj, status: i64, version: Obj, headers: Obj) -> Obj
+    @objc("didReceiveResponse:") fn did_respond(task: Obj, response: Obj)
+    @objc("didReceiveData:") fn did_data(task: Obj, data: Obj)
+    @objc("didFinish") fn did_finish(task: Obj)
+    @objc("body") fn message_body(message: Obj) -> Obj
+    @objc("webView") fn message_view(message: Obj) -> Obj
+    @objc("URL") fn view_url(view: Obj) -> Option<Obj>
+
+    // ---- blocks for what comes back later ----
+    @objc_block("once") fn pair_block(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.OnceBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("once") fn one_block(f: Option<Obj> -> ()) -> objc.OnceBlock<fn(Option<Obj>) -> ()>
+    @objc_block("once") fn code_block(f: i64 -> ()) -> objc.OnceBlock<fn(i64) -> ()>
+}

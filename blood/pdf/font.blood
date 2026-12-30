@@ -1,0 +1,556 @@
+/// A font as a PDF describes it: which glyph a code means, what it looks like, how wide it is and what it says.
+namespace design.pdf
+
+enum Program {
+    Sfnt(Sfnt)
+    Cff(Cff)
+    Type1(Type1)
+    None
+}
+
+struct Glyph {
+    /// What it says; "" when the file does not tell.
+    letters: str
+    /// How far it moves on, in thousandths.
+    width: f64
+    cmds: Vec<Cmd>
+    /// Two glyphs with the same number look the same.
+    shape: u64
+}
+
+struct Font {
+    name: str
+    id: u64
+    composite: bool
+    type3: bool
+    program: Program
+    zapf: bool
+    symbolic: bool
+    /// The glyph name of each code where the file says one; "" where the font's own applies.
+    codes: Vec<str>
+    widths: Map<u64, f64>
+    missing: Option<f64>
+    text: CodeMap
+    /// Composite fonts: from code to character number.
+    cmap: CodeMap
+    gids: Vec<u64>
+    by_number: Map<u64, u64>
+    by_name: Map<str, u64>
+    mac: Vec<str>
+    /// Type 3: the drawing of each name.
+    procs: Map<str, pdf.ObjId>
+    matrix: Mat
+    resources: Option<pdf.ObjId>
+    /// A mark of the font program's bytes, or which of the fourteen it is: what two fonts may share.
+    file: u64
+    standard: Option<u64>
+    /// Composite fonts of an Asian collection that do not say their text: character number to Unicode.
+    collection: Vec<u16>
+    far: Map<u64, u64>
+}
+
+fn Font.blank(id: u64) -> Font {
+    Font { name: "Text", id, composite: false, type3: false, program: .None, zapf: false, symbolic: false, codes: [], widths: Map.new(), missing: .None, text: CodeMap.empty(), cmap: CodeMap.empty(), gids: [], by_number: Map.new(), by_name: Map.new(), mac: [], procs: Map.new(), matrix: Mat.of(0.001, 0.0, 0.0, 0.001, 0.0, 0.0), resources: .None, file: 0, standard: .None, collection: [], far: Map.new() }
+}
+
+/// The name without the mark of a subset ("ABCDEF+").
+fn plain_name(name: str) -> str {
+    if name.len() > 7 && name.byte(6) == '+' {
+        let marked = true
+        for i in 0..6 {
+            let b = name.byte(i)
+            if b < 'A' || b > 'Z' { marked = false }
+        }
+        if marked { return name[7..].clone() }
+    }
+    name.clone()
+}
+
+/// Which of the fourteen stands in for a font that the file does not bring.
+fn standard_font(name: str, flags: u64) -> u64 {
+    let low = small(name)
+    if low.contains("dingbat") { return 13 }
+    if low == "symbol" || low.starts_with("symbol,") || low == "symbolmt" || low.starts_with("symbol-") { return 12 }
+    let bold: u64 = if low.contains("bold") || low.contains("black") || low.contains("heavy") || (flags & 262144) != 0 { 1 } else { 0 }
+    let slant: u64 = if low.contains("italic") || low.contains("oblique") || (flags & 64) != 0 { 2 } else { 0 }
+    let sans = low.contains("arial") || low.contains("helvetica") || low.contains("sans") || low.contains("verdana") || low.contains("calibri")
+    let family: u64 = if low.contains("courier") || low.contains("mono") || (flags & 1) != 0 {
+        4
+    } else if !sans && (low.contains("times") || low.contains("serif") || low.contains("georgia") || low.contains("garamond") || (flags & 2) != 0) {
+        8
+    } else {
+        0
+    }
+    family + bold + slant
+}
+
+/// Without capitals and spaces, to compare names by.
+fn small(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        if c != ' ' { out.push_char(std.text.lower_char(c)) }
+    }
+    out
+}
+
+fn standard_cff(which: u64) -> Option<Cff> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(standard_program(which)), .Standard) catch { _ => return .None }
+    Cff.parse(bytes.clone())
+}
+
+fn read_widths(mut s: Src, mut f: Font, list: pdf.ObjId) {
+    // `code [w w w]` or `from to w`.
+    let items = s.items(list)
+    let i: u64 = 0
+    while i + 1 < items.len() && f.widths.len() < 70_000 {
+        let from = s.num(items[i]) ?? 0.0
+        let second = s.resolve(items[i + 1])
+        if s.at(second) is .Array { .. } {
+            let ws = s.nums(second)
+            for k in 0..ws.len() { f.widths.insert(small_number(from) + k, ws[k]) }
+            i += 2
+        } else if i + 2 < items.len() {
+            let to = s.num(second) ?? 0.0
+            let w = s.num(items[i + 2]) ?? 0.0
+            let a = small_number(from)
+            let b = small_number(to)
+            if b >= a && b - a < 70_000 {
+                for k in a..b + 1 { f.widths.insert(k, w) }
+            }
+            i += 3
+        } else {
+            break
+        }
+    }
+}
+
+fn Font.read_program(mut f: Font, mut s: Src, descriptor: pdf.ObjId) {
+    let one = s.get(descriptor, "FontFile")
+    if one is .Some(x) {
+        let bytes = s.stream(x)
+        if bytes is .Some(b) {
+            let got = Type1.parse(b.view_of())
+            if got is .Some(t) {
+                f.program = .Type1(t.clone())
+                f.file = program_mark(b.view_of())
+            }
+        }
+    }
+    if !(f.program is .None) { return }
+    let two = s.get(descriptor, "FontFile2")
+    let three = s.get(descriptor, "FontFile3")
+    for found in [two, three] {
+        let .Some(x) = found else { continue }
+        if !(f.program is .None) { break }
+        let bytes = s.stream(x)
+        let .Some(b) = bytes else { continue }
+        if b.len() > 4 && b[0] == 1 && b[1] == 0 {
+            let got = Cff.parse(b.clone())
+            if got is .Some(c) { f.program = .Cff(c.clone()) }
+        } else {
+            let got = Sfnt.parse(b.clone())
+            if got is .Some(t) { f.program = .Sfnt(t.clone()) }
+        }
+        if !(f.program is .None) { f.file = program_mark(b.view_of()) }
+    }
+}
+
+fn program_mark(bytes: [u8]) -> u64 {
+    (std.hash.crc32(bytes).to_u64() << 32) | bytes.len()
+}
+
+/// Reads the font dictionary `dict`.
+fn load_font(mut s: Src, dict: pdf.ObjId, id: u64) -> Font {
+    let f = Font.blank(id)
+    let subtype = s.name_of(dict, "Subtype")
+    let base = plain_name(s.name_of(dict, "BaseFont"))
+    let unicode = s.get(dict, "ToUnicode")
+    if unicode is .Some(u) {
+        let bytes = s.stream(u)
+        if bytes is .Some(b) { f.text.read(b.view_of()) }
+    }
+    if subtype == "Type0" {
+        f.load_composite(mut s, dict)
+    } else if subtype == "Type3" {
+        f.load_type3(mut s, dict)
+    } else {
+        f.load_simple(mut s, dict, base)
+    }
+    // Only composite and TrueType fonts give their name to the face; the rest are "Text". (The Mac would also
+    // set a face that is called Helvetica, Times or Courier in its own way.)
+    if base != "" && (f.composite || f.program is .Sfnt(_) && f.standard is .None) { f.name = base }
+    if f.program is .Cff(c) {
+        if c.numbered { f.by_number = c.numbers() } else { f.by_name = c.names() }
+    }
+    if f.program is .Sfnt(t) {
+        if t.cff is .Some(c) {
+            if c.numbered { f.by_number = c.numbers() } else { f.by_name = c.names() }
+        } else {
+            let names = t.names()
+            for g in 0..names.len() {
+                if names[g] != "" && !f.by_name.contains_str(names[g]) { f.by_name.insert(names[g].clone(), g) }
+            }
+        }
+    }
+    f
+}
+
+fn Font.load_composite(mut f: Font, mut s: Src, dict: pdf.ObjId) {
+    f.composite = true
+    f.cmap = CodeMap.named("Identity-H")
+    let encoding = s.get(dict, "Encoding")
+    if encoding is .Some(e) {
+        let named = s.name(e)
+        if named is .Some(n) {
+            f.cmap = CodeMap.named(n)
+        } else {
+            let bytes = s.stream(e)
+            if bytes is .Some(b) {
+                let m = CodeMap.empty()
+                m.vertical = (s.num_of(e, "WMode") ?? 0.0) == 1.0
+                m.read(b.view_of())
+                if m.space.len() == 0 { m.space.push(CodeRange { bytes: 2, from: 0, to: 0xFFFF }) }
+                f.cmap = m
+            }
+        }
+    }
+    let kids = s.items_of(dict, "DescendantFonts")
+    if kids.len() == 0 { return }
+    let child = s.resolve(kids[0])
+    f.missing = .Some(s.num_of(child, "DW") ?? 1000.0)
+    let w = s.get(child, "W")
+    if w is .Some(x) { read_widths(mut s, mut f, x) }
+    let map = s.get(child, "CIDToGIDMap")
+    if map is .Some(x) {
+        let bytes = s.stream(x)
+        if bytes is .Some(b) {
+            let i: u64 = 0
+            while i + 1 < b.len() && i < 131_072 {
+                f.gids.push((b[i].to_u64() << 8) | b[i + 1].to_u64())
+                i += 2
+            }
+        }
+    }
+    let descriptor = s.get(child, "FontDescriptor")
+    if descriptor is .Some(d) { f.read_program(mut s, d) }
+    if f.program is .None {
+        // The file does not bring it: one of the fourteen stands in for what it has, the Latin letters.
+        let flags: u64 = if descriptor is .Some(d) { (s.num_of(d, "Flags") ?? 0.0).to_u64() } else { 0 }
+        let which = standard_font(plain_name(s.name_of(dict, "BaseFont")), flags)
+        let got = standard_cff(which)
+        if got is .Some(c) {
+            f.program = .Cff(c.clone())
+            f.standard = .Some(which)
+            f.codes = code_names(WIN_ANSI)
+        }
+    }
+    // A predefined map says the collection itself; otherwise the font does.
+    if f.cmap.collection != "" && f.text.text.len() == 0 { f.collection = collection(f.cmap.collection, mut f.far) }
+    let info = s.get(child, "CIDSystemInfo")
+    if info is .Some(x) && f.text.text.len() == 0 && f.collection.len() == 0 {
+        let ordering = s.get(x, "Ordering")
+        if ordering is .Some(o) {
+            let words = s.text(o)
+            if words is .Some(w) { f.collection = collection(std.text.from_utf8_lossy(w.view_of()), mut f.far) }
+        }
+    }
+}
+
+fn packed_bytes(packed: str) -> Vec<u8> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) catch { _ => return [] }
+    std.compress.deflate.inflate_zlib(bytes.view_of(), std.compress.deflate.Options { max_out: 1_000_000 }) catch { _ => return [] }
+}
+
+/// What a letter's shape is called when no font here has it: the computer's own fonts are left to show it.
+const NOT_HERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The table of one of the four Asian collections; empty for any other. `far` gets the letters beyond it.
+fn collection(ordering: str, mut far: Map<u64, u64>) -> Vec<u16> {
+    let packed: (str, str) = match ordering {
+        "Japan1" => (UCS2_JAPAN1.clone(), FAR_JAPAN1.clone()),
+        "GB1" => (UCS2_GB1.clone(), FAR_GB1.clone()),
+        "CNS1" => (UCS2_CNS1.clone(), FAR_CNS1.clone()),
+        "Korea1" => (UCS2_KOREA1.clone(), FAR_KOREA1.clone()),
+        _ => return [],
+    }
+    let more = packed_bytes(packed.1)
+    let at: u64 = 0
+    while at + 5 <= more.len() {
+        far.insert(be(more.view_of(), at, 2), be(more.view_of(), at + 2, 3))
+        at += 5
+    }
+    let plain = packed_bytes(packed.0)
+    let out: Vec<u16> = []
+    let last: u64 = 0
+    let i: u64 = 0
+    while i + 1 < plain.len() {
+        let step = (plain[i].to_u64() << 8) | plain[i + 1].to_u64()
+        let v = (last + step + 1) & 0xFFFF
+        out.push(v.to_u16())
+        last = v
+        i += 2
+    }
+    out
+}
+
+fn Font.load_type3(mut f: Font, mut s: Src, dict: pdf.ObjId) {
+    f.type3 = true
+    let m = s.nums_of(dict, "FontMatrix")
+    if m.len() == 6 { f.matrix = Mat.from(m) }
+    let procs = s.get(dict, "CharProcs")
+    if procs is .Some(p) {
+        for e in s.entries(p) { f.procs.insert(e.0.clone(), e.1) }
+    }
+    f.resources = s.get(dict, "Resources")
+    f.codes = Vec.filled(256, "")
+    f.read_encoding(mut s, dict)
+    let first = small_number(s.num_of(dict, "FirstChar") ?? 0.0)
+    let widths = s.nums_of(dict, "Widths")
+    for i in 0..least(widths.len(), 256) { f.widths.insert(first + i, widths[i] * f.matrix.a * 1000.0) }
+}
+
+/// `/Encoding`: a name, or a name with differences.
+fn Font.read_encoding(mut f: Font, mut s: Src, dict: pdf.ObjId) {
+    let encoding = s.get(dict, "Encoding")
+    let .Some(e) = encoding else { return }
+    let base = s.name(e)
+    if base is .None { base = .Some(s.name_of(e, "BaseEncoding")) }
+    if base is .Some(n) {
+        let table: str = match n {
+            "WinAnsiEncoding" => WIN_ANSI.clone(),
+            "MacRomanEncoding" => MAC_ROMAN.clone(),
+            "MacExpertEncoding" => MAC_EXPERT.clone(),
+            "StandardEncoding" => STANDARD.clone(),
+            _ => "",
+        }
+        if table != "" {
+            let names = code_names(table)
+            for c in 0..256 {
+                if names[c] != "-" { f.codes[c] = names[c].clone() }
+            }
+        }
+    }
+    let differences = s.items_of(e, "Differences")
+    let code: u64 = 0
+    for x in differences {
+        let number = s.num(x)
+        if number is .Some(v) {
+            code = small_number(v)
+        } else {
+            let name = s.name(x)
+            if name is .Some(n) && code < 256 { f.codes[code] = n.clone() }
+            code += 1
+        }
+    }
+}
+
+fn Font.load_simple(mut f: Font, mut s: Src, dict: pdf.ObjId, base: str) {
+    f.codes = Vec.filled(256, "")
+    let flags: u64 = 0
+    let descriptor = s.get(dict, "FontDescriptor")
+    if descriptor is .Some(d) {
+        flags = (s.num_of(d, "Flags") ?? 0.0).to_u64()
+        let missing = s.num_of(d, "MissingWidth")
+        if missing is .Some(w) && w > 0.0 { f.missing = .Some(w) }
+        f.read_program(mut s, d)
+    }
+    f.symbolic = (flags & 4) != 0 && (flags & 32) == 0
+    let first = small_number(s.num_of(dict, "FirstChar") ?? 0.0)
+    let widths = s.nums_of(dict, "Widths")
+    for i in 0..least(widths.len(), 256) { f.widths.insert(first + i, widths[i]) }
+    if f.program is .None {
+        // The file does not bring it: one of the fourteen stands in.
+        let which = standard_font(base, flags)
+        let got = standard_cff(which)
+        if got is .Some(c) { f.program = .Cff(c.clone()) }
+        f.standard = .Some(which)
+        f.zapf = which == 13
+        f.read_encoding(mut s, dict)
+        let own: str = if which == 12 { SYMBOL.clone() } else if which == 13 { ZAPF.clone() } else { STANDARD.clone() }
+        let names = code_names(own)
+        for c in 0..256 {
+            if f.codes[c] == "" && names[c] != "-" { f.codes[c] = names[c].clone() }
+        }
+    } else {
+        f.read_encoding(mut s, dict)
+    }
+    if f.program is .Sfnt(_) {
+        for name in code_names(MAC_OS) { f.mac.push(name.clone()) }
+    }
+}
+
+/// The glyph name of a code: what the file says, else what the font says.
+fn Font.glyph_name(f: Font, code: u64) -> str {
+    if code < f.codes.len() && f.codes[code] != "" { return f.codes[code].clone() }
+    if code >= 256 { return "" }
+    match f.program {
+        .Type1(t) => if code < t.codes.len() && t.codes[code] != "-" { t.codes[code].clone() } else { "" },
+        .Cff(c) => if c.codes.len() == 256 { c.glyph_name(c.codes[code].to_u64()) } else { "" },
+        _ => "",
+    }
+}
+
+fn Font.sfnt_glyph(f: Font, t: Sfnt, code: u64, names: Names) -> u64 {
+    let name = if code < f.codes.len() { f.codes[code].clone() } else { "" }
+    let letters = if name == "" { "" } else { names.letters(name, f.zapf) }
+    let point: u64 = 0
+    for c in letters.chars() {
+        point = c.to_u64()
+        break
+    }
+    let g: u64 = 0
+    if !f.symbolic && name != "" {
+        if point > 0 { g = t.char_glyph(3, 1, point) }
+        if g == 0 && point > 0 { g = t.char_glyph(3, 10, point) }
+        if g == 0 && t.has(1, 0) {
+            for i in 0..f.mac.len() {
+                if f.mac[i] == name {
+                    g = t.char_glyph(1, 0, i)
+                    break
+                }
+            }
+        }
+    }
+    if g == 0 && t.has(3, 0) {
+        for high in [0u64, 0xF000, 0xF100, 0xF200] {
+            g = t.char_glyph(3, 0, high + code)
+            if g != 0 { break }
+        }
+    }
+    if g == 0 { g = t.char_glyph(1, 0, code) }
+    if g == 0 && name != "" {
+        let named: Option<u64> = f.by_name.get_cloned(name)
+        g = named ?? 0
+    }
+    if g == 0 { g = t.char_glyph(3, 1, if point > 0 { point } else { code }) }
+    if g == 0 && t.subs.len() == 0 { g = code }
+    g
+}
+
+fn Font.cff_gid(f: Font, c: Cff, code: u64, names: Names) -> u64 {
+    let name = if code < f.codes.len() { f.codes[code].clone() } else { "" }
+    if name != "" {
+        let found: Option<u64> = f.by_name.get_cloned(name)
+        if found is .Some(g) { return g }
+    }
+    if code < c.codes.len() { c.codes[code].to_u64() } else { 0 }
+}
+
+/// What the code means in this font.
+fn Font.glyph(f: Font, code: u64, names: Names) -> Glyph {
+    let written: Option<str> = f.text.text.get_cloned(code)
+    let letters = written ?? ""
+    if letters == "\u{0}" { letters = "" }
+    let number = if f.composite { f.cmap.cid(code) } else { code }
+    let width: Option<f64> = f.widths.get_cloned(number)
+    if width is .None { width = f.missing }
+    let cmds: Vec<Cmd> = []
+    let gid: u64 = 0
+    let own: f64 = 0.0
+    if f.composite {
+        if letters == "" && number < f.collection.len() && f.collection[number] != 0 { push_code(mut letters, f.collection[number].to_u64()) }
+        if letters == "" && f.collection.len() > 0 {
+            let beyond: Option<u64> = f.far.get_cloned(number)
+            if beyond is .Some(u) { push_code(mut letters, u) }
+        }
+        if letters == "" && f.cmap.unicode { push_code(mut letters, code) }
+        gid = number
+        match f.program {
+            .Cff(c) => if f.standard is .Some(_) {
+                let found = f.stand_in_glyph(letters, names)
+                if found is .Some(g) {
+                    let drawn = c.glyph(g)
+                    cmds = drawn.0.clone()
+                    own = drawn.1
+                    // A width the file gives for this one letter stretches it.
+                    if f.widths.get_cloned(number) is .Some(w) && own > 0.0 && own != w { cmds = turned(cmds, Mat.of(w / own, 0.0, 0.0, 1.0, 0.0, 0.0)) }
+                    gid = g
+                } else {
+                    gid = NOT_HERE
+                }
+            } else {
+                if c.numbered {
+                    let found: Option<u64> = f.by_number.get_cloned(number)
+                    gid = found ?? 0
+                }
+                let drawn = c.glyph(gid)
+                cmds = drawn.0.clone()
+                own = drawn.1
+            },
+            .Sfnt(t) => {
+                if number < f.gids.len() { gid = f.gids[number] }
+                if t.cff is .Some(c) && c.numbered {
+                    let found: Option<u64> = f.by_number.get_cloned(number)
+                    gid = found ?? 0
+                    let at = gid
+                    if at < c.charset.len() { gid = c.charset[at].to_u64() }
+                    gid = number
+                }
+                if f.cmap.unicode && f.cmap.under.len() == 0 { gid = t.char_glyph(3, 1, code) }
+                cmds = t.glyph(gid)
+                own = t.width(gid)
+            },
+            _ => (),
+        }
+    } else {
+        let name = f.glyph_name(code)
+        match f.program {
+            .Type1(t) => {
+                let found = t.glyph(name)
+                if found is .None { found = t.glyph(".notdef") }
+                if found is .Some(x) {
+                    cmds = x.0.clone()
+                    own = x.1
+                }
+                let at: Option<u64> = t.named.get_cloned(name)
+                gid = at ?? 0
+            },
+            .Cff(c) => {
+                gid = f.cff_gid(c, code, names)
+                let drawn = c.glyph(gid)
+                cmds = drawn.0.clone()
+                own = drawn.1
+                if name == "" { name = c.glyph_name(gid) }
+            },
+            .Sfnt(t) => {
+                if t.cff is .Some(c) {
+                    gid = f.cff_gid(c, code, names)
+                    if gid == 0 { gid = f.sfnt_glyph(t, code, names) }
+                } else {
+                    gid = f.sfnt_glyph(t, code, names)
+                }
+                cmds = t.glyph(gid)
+                own = t.width(gid)
+            },
+            .None => (),
+        }
+        if letters == "" && name != "" { letters = names.letters(name, f.zapf) }
+        // A symbol font without names still has letters in its own table.
+        if letters == "" && f.program is .Sfnt(_) && !f.symbolic && code >= 32 && code < 127 { push_code(mut letters, code) }
+    }
+    let wide = width ?? own
+    let shape: u64 = if gid == NOT_HERE { NOT_HERE } else { (f.id << 32) | gid }
+    Glyph { letters, width: wide, cmds, shape }
+}
+
+/// The glyph of a stand-in font for this one letter.
+fn Font.stand_in_glyph(f: Font, letters: str, names: Names) -> Option<u64> {
+    let first: Option<u64> = .None
+    let many: u64 = 0
+    for c in letters.chars() {
+        if many == 0 { first = .Some(c.to_u64()) }
+        many += 1
+        if many > 1 { return .None }
+    }
+    let .Some(u) = first else { return .None }
+    // Most are where Windows has them.
+    if u < 256 && u < f.codes.len() && f.codes[u] != "-" && f.codes[u] != "" {
+        let found: Option<u64> = f.by_name.get_cloned(f.codes[u])
+        if found is .Some(g) { return .Some(g) }
+    }
+    if u >= 0x3000 { return .None }
+    for name in f.by_name.keys_view() {
+        if names.letters(name, false) == letters { return f.by_name.get_cloned(name) }
+    }
+    .None
+}

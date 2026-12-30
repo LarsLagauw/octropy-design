@@ -1,0 +1,16 @@
+/// The program.
+Package {
+    name: "design.app"
+    version: "0.3.0"
+    entry: "design.app.main"
+    deps: [
+        Dep { name: "design.canvas" }
+        Dep { name: "design.pdf" }
+        Dep { name: "pdf" }
+        Dep { name: "design.host", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["design_*"]
+        common: Link { c_sources: ["own.c"], c_flags: ["-std=c23"] }
+    }
+}

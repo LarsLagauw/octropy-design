@@ -1,0 +1,181 @@
+/// Windows: Win32 and WebView2, in windows.c. As on the other systems, what happens is put in a list and the program is
+/// called to take it (c.blood).
+namespace design.host
+
+@target(os: "windows")
+pub extern service Win {
+    fn begin(list: u64, trying: bool) = "design_win_begin"
+    fn run() = "design_win_run"
+    fn post() = "design_win_post"
+    fn quit() = "design_win_quit"
+    fn copy(from: u64, mut into: [u8]) = "design_win_copy"
+    fn open_main(name: std.ffi.CStr, url: std.ffi.CStr) = "design_win_open_main"
+    fn open_player(name: std.ffi.CStr, url: std.ffi.CStr) = "design_win_open_player"
+    fn open_studio() = "design_win_open_studio"
+    fn close(view: i32) = "design_win_close"
+    fn load(view: i32, url: std.ffi.CStr) = "design_win_load"
+    fn eval(view: i32, script: std.ffi.CStr) = "design_win_eval"
+    fn ask_eval(view: i32, script: std.ffi.CStr, tag: u64) = "design_win_ask_eval"
+    fn title(text: std.ffi.CStr) = "design_win_title"
+    fn theme(look: std.ffi.CStr, dark: bool) = "design_win_theme"
+    fn window(what: std.ffi.CStr) = "design_win_window"
+    fn front() = "design_win_front"
+    fn fullscreen() = "design_win_fullscreen"
+    fn choose(tag: u64, mode: i32, name: std.ffi.CStr, kinds: std.ffi.CStr) = "design_win_choose"
+    fn respond(task: u64, status: i64, kind: std.ffi.CStr, policy: std.ffi.CStr, body: [u8]) = "design_win_respond"
+    fn studio_size(width: f64, height: f64, scale: f64) = "design_win_studio_size"
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64) = "design_win_snapshot"
+    fn pdf(w: f64, h: f64, tag: u64) = "design_win_pdf"
+    fn after(ms: u64, tag: u64) = "design_win_after"
+    fn tick(ms: u64) = "design_win_tick"
+    fn trash(path: std.ffi.CStr) -> bool = "design_win_trash"
+    fn open_web(url: std.ffi.CStr) = "design_win_open_web"
+    fn folder(which: i32, mut into: [u8]) -> u64 = "design_win_folder"
+    fn born(path: std.ffi.CStr) -> u64 = "design_win_born"
+    fn later(ctx: u64) = "design_win_later"
+    fn outside(may: bool) = "design_win_outside"
+    fn bridge(path: std.ffi.CStr, word: std.ffi.CStr) -> u64 = "design_win_bridge"
+}
+
+/// The list of events, to make `Windows` with.
+pub fn open_win() -> u64 { waiting() }
+
+/// The sockets are looked at on a timer: the numbers Blood holds them by mean nothing to C, so it cannot wait for them. Gives
+/// what there is to say about them.
+priv fn look(watched: Vec<(i32, bool)>) -> Vec<Event> needs { std.sys.Poll } {
+    let out: Vec<Event> = []
+    // Each socket once, with all that is watched of it.
+    let each: Vec<(i32, bool, bool)> = []
+    for i in 0..watched.len() {
+        let (fd, write) = watched[i]
+        let at: Option<u64> = .None
+        for j in 0..each.len() { if each[j].0 == fd { at = .Some(j) } }
+        match at {
+            .Some(j) => each[j] = (fd, each[j].1 || !write, each[j].2 || write)
+            .None => each.push((fd, !write, write))
+        }
+    }
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = opened else { return out }
+    for i in 0..each.len() {
+        let (fd, reading, writing) = each[i]
+        let interest = if reading && writing { std.sys.Interest.of(.Readable).with(.Writable) } else if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: i }, interest) catch { std.sys.IoError { .. } => () }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(0))
+    if waited is .Ok(_) {
+        for e in events {
+            let (fd, reading, writing) = each[e.token.raw]
+            if reading && (e.readable || e.hangup) { out.push(Event.Ready { fd: fd, write: false }) }
+            if writing && (e.writable || e.hangup) { out.push(Event.Ready { fd: fd, write: true }) }
+        }
+    }
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    out
+}
+
+/// Every so often while sockets are watched: soon again after something came, else at leisure.
+priv fn tick(h: u64) needs { Win, std.sys.Poll } {
+    let watched = std.hot.with_box<Waiting, Vec<(i32, bool)>>(h) { w => w.watched.clone() }
+    if watched.is_empty() {
+        Win.tick(0)
+        return
+    }
+    let found = look(watched)
+    Win.tick(if found.is_empty() { 40 } else { 5 })
+    for e in move found { if enqueue(h, move e) { Win.post() } }
+}
+
+@target(os: "windows")
+@c_fn("design_win_event")
+pub fn win_event(list: u64, kind: i32, number: u64, at: u64, length: u64) {
+    provide { Win, std.sys.Host } {
+        // 9: `TICK` of windows.c.
+        if kind == 9 {
+            tick(list)
+        } else {
+            let data: Vec<u8> = Vec.filled(length, 0)
+            if length > 0 { Win.copy(at, mut data.items.slice_mut(0, length)) }
+            if enqueue(list, c_event(kind, number, move data)) { Win.post() }
+        }
+    }
+}
+
+/// A folder the system names, or nothing.
+priv fn win_folder(which: i32) -> str needs { Win } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    let n = Win.folder(which, mut room.items.slice_mut(0, 4096))
+    if n > 4096 { return "" }
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(room[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The menu bar is the Mac's alone, and the page picks colours from the screen with the webview's own magnifying glass.
+pub layer Windows(queue: u64): Host needs { Win } {
+    fn begin(trying: bool) { Win.begin(queue, trying) }
+    fn run(app: u64) {
+        keep_app(queue, app)
+        Win.run()
+    }
+    fn app() -> u64 { kept_app(queue) }
+    fn take() -> Vec<Event> { taken(queue) }
+    fn open_main(name: str, url: str) { provide { std.mem.Arena } { Win.open_main(c_of(name), c_of(url)) } }
+    fn open_player(name: str, url: str) { provide { std.mem.Arena } { Win.open_player(c_of(name), c_of(url)) } }
+    fn open_studio() { Win.open_studio() }
+    fn close(view: View) { Win.close(view_number(view)) }
+    fn load(view: View, url: str) { provide { std.mem.Arena } { Win.load(view_number(view), c_of(url)) } }
+    fn eval(view: View, script: str) { provide { std.mem.Arena } { Win.eval(view_number(view), c_of(script)) } }
+    fn ask_eval(view: View, script: str, tag: u64) { provide { std.mem.Arena } { Win.ask_eval(view_number(view), c_of(script), tag) } }
+    fn title(text: str) { provide { std.mem.Arena } { Win.title(c_of(text)) } }
+    fn theme(look: str, dark: bool) { provide { std.mem.Arena } { Win.theme(c_of(look), dark) } }
+    fn window(what: str) { provide { std.mem.Arena } { Win.window(c_of(what)) } }
+    fn front() { Win.front() }
+    fn fullscreen() { Win.fullscreen() }
+    fn menus(spec: std.json.Value, name: str, version: str) {}
+    fn choose(what: Choose, tag: u64) {
+        provide { std.mem.Arena } {
+            let (mode, name, kinds) = asked_for(what)
+            Win.choose(tag, mode, c_of(name), c_of(kinds))
+        }
+    }
+    fn sample_colour(tag: u64) { if enqueue(queue, Event.Colour { tag: tag, hex: Option<str>.None }) { Win.post() } }
+    fn respond(task: u64, status: i64, kind: str, policy: str, body: [u8]) {
+        provide { std.mem.Arena } { Win.respond(task, status, c_of(kind), c_of(policy), body) }
+    }
+    fn studio_size(width: f64, height: f64, scale: f64) { Win.studio_size(width, height, scale) }
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64) { Win.snapshot(x, y, w, h, width, tag) }
+    fn pdf(x: f64, y: f64, w: f64, h: f64, tag: u64) { Win.pdf(w, h, tag) }
+    fn after(ms: u64, tag: u64) { Win.after(ms, tag) }
+    fn watch(fd: i32, write: bool) {
+        std.hot.with_box_mut<Waiting, ()>(queue) { w => w.watched.push((fd, write)) }
+        Win.tick(5)
+    }
+    fn unwatch(fd: i32, write: bool) {
+        std.hot.with_box_mut<Waiting, ()>(queue) { w =>
+            let rest: Vec<(i32, bool)> = []
+            for i in 0..w.watched.len() {
+                let (f, wr) = w.watched[i]
+                if f != fd || wr != write { rest.push((f, wr)) }
+            }
+            w.watched = rest
+        }
+    }
+    fn trash(path: str) -> bool { provide { std.mem.Arena } { Win.trash(c_of(path)) } }
+    fn open_web(url: str) { provide { std.mem.Arena } { Win.open_web(c_of(url)) } }
+    fn folders(home: str, name: str) -> (str, str) {
+        let documents = win_folder(0)
+        let data = win_folder(1)
+        ("$documents\\$name", "$data\\$name")
+    }
+    fn font_folders(home: str) -> Vec<str> {
+        let data = win_folder(1)
+        [win_folder(2), "$data\\Microsoft\\Windows\\Fonts"]
+    }
+    fn born(path: str) -> u64 { provide { std.mem.Arena } { Win.born(c_of(path)) } }
+    fn later(ctx: u64) { Win.later(ctx) }
+    fn quit() { Win.quit() }
+    fn outside(may: bool) { Win.outside(may) }
+    fn bridge(path: str, word: str) -> u64 { provide { std.mem.Arena } { Win.bridge(c_of(path), c_of(word)) } }
+}

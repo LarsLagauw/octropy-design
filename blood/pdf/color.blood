@@ -1,0 +1,473 @@
+/// Colour spaces, down to the red, green and blue of the screen.
+namespace design.pdf
+
+enum Space {
+    Gray
+    Rgb
+    Cmyk(u64)
+    /// Colours of a profile that are not the screen's: a curve for each, and for three of them a matrix.
+    Toned { curves: Vec<f64>, matrix: Vec<f64>, icc: Vec<u8> }
+    Lab { white: Vec<f64>, range: Vec<f64> }
+    Indexed { base: u64, high: u64, table: Vec<u8> }
+    Tint { parts: u64, alt: u64, func: Func }
+    Pattern(Option<u64>)
+    /// Paints nothing (the separation called "None").
+    Blank
+}
+
+/// A colour profile that goes through a table: input curves, a grid, output curves.
+struct Profile {
+    inputs: u64
+    grid: u64
+    in_size: u64
+    out_size: u64
+    /// Where the three parts begin, in values.
+    data: Vec<u16>
+    lab: bool
+}
+
+struct Colors {
+    spaces: Vec<Space>
+    profiles: Vec<Profile>
+    /// The space made of each profile already read.
+    known: Map<pdf.ObjId, u64>
+}
+
+const GRAY: u64 = 0
+const RGB: u64 = 1
+const CMYK: u64 = 2
+
+fn Colors.new() -> Colors {
+    let c = Colors { spaces: [.Gray, .Rgb, .Cmyk(0)], profiles: [], known: Map.new() }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(CGATS001), .Standard) catch { _ => return c }
+    let p = read_profile(bytes.view_of())
+    if p is .Some(x) { c.profiles.push(x.clone()) }
+    c
+}
+
+fn Colors.add(mut c: Colors, move s: Space) -> u64 {
+    if c.spaces.len() > 4000 { return GRAY }
+    c.spaces.push(s)
+    c.spaces.len() - 1
+}
+
+/// How many numbers a colour of this space has.
+fn Colors.size(c: Colors, at: u64) -> u64 {
+    match c.spaces[at] {
+        .Gray => 1,
+        .Rgb => 3,
+        .Cmyk(_) => 4,
+        .Toned { curves: _, matrix, icc: _ } => if matrix.len() == 9 { 3 } else { 1 },
+        .Lab { .. } => 3,
+        .Indexed { .. } => 1,
+        .Tint { parts, alt: _, func: _ } => parts,
+        .Pattern(_) => 0,
+        .Blank => 1,
+    }
+}
+
+/// The colour a space begins with.
+fn Colors.first(c: Colors, at: u64) -> Vec<f64> {
+    match c.spaces[at] {
+        .Cmyk(_) => [0.0, 0.0, 0.0, 1.0],
+        .Tint { parts, alt: _, func: _ } => Vec.filled(parts, 1.0),
+        _ => Vec.filled(c.size(at), 0.0),
+    }
+}
+
+/// The profile a picture of this space should carry along, when it is not the screen's.
+fn Colors.profile(c: Colors, at: u64) -> Vec<u8> {
+    match c.spaces[at] {
+        .Toned { curves: _, matrix: _, icc } => icc.clone(),
+        _ => [],
+    }
+}
+
+fn part(v: Vec<f64>, i: u64) -> f64 {
+    let x: f64 = if i < v.len() { v[i] } else { 0.0 }
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn Colors.rgb(c: Colors, at: u64, v: Vec<f64>, depth: u64) -> (f64, f64, f64) {
+    let black: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    if depth > 4 { return black }
+    match c.spaces[at] {
+        .Gray => {
+            let g = part(v, 0)
+            (g, g, g)
+        },
+        .Rgb => (part(v, 0), part(v, 1), part(v, 2)),
+        .Toned { curves, matrix, icc: _ } => {
+            if matrix.len() == 9 {
+                let r = along(curves, 0, part(v, 0))
+                let g = along(curves, 1, part(v, 1))
+                let b = along(curves, 2, part(v, 2))
+                xyz_rgb(matrix[0] * r + matrix[1] * g + matrix[2] * b, matrix[3] * r + matrix[4] * g + matrix[5] * b, matrix[6] * r + matrix[7] * g + matrix[8] * b)
+            } else {
+                let y = curve_srgb(along(curves, 0, part(v, 0)))
+                (y, y, y)
+            }
+        },
+        .Cmyk(p) => {
+            if p < c.profiles.len() {
+                c.profiles[p].rgb([part(v, 0), part(v, 1), part(v, 2), part(v, 3)])
+            } else {
+                let k = 1.0 - part(v, 3)
+                ((1.0 - part(v, 0)) * k, (1.0 - part(v, 1)) * k, (1.0 - part(v, 2)) * k)
+            }
+        },
+        .Lab { white: _, range } => {
+            let l: f64 = if v.len() > 0 { v[0] } else { 0.0 }
+            let a: f64 = if v.len() > 1 { clamp_to(v[1], range, 0) } else { 0.0 }
+            let b: f64 = if v.len() > 2 { clamp_to(v[2], range, 1) } else { 0.0 }
+            lab_rgb(l, a, b)
+        },
+        .Indexed { base, high, table } => {
+            let i: u64 = if v.len() > 0 && v[0] > 0.0 { (v[0] + 0.5).floor().to_u64() } else { 0 }
+            let index = least(i, high)
+            let n = c.size(base)
+            let out: Vec<f64> = []
+            let lab = c.spaces[base] is .Lab { .. }
+            for k in 0..n {
+                let p = index * n + k
+                let byte: f64 = if p < table.len() { table[p].to_f64() } else { 0.0 }
+                if lab {
+                    out.push(if k == 0 { byte * 100.0 / 255.0 } else { byte - 128.0 })
+                } else {
+                    out.push(byte / 255.0)
+                }
+            }
+            c.rgb(base, out, depth + 1)
+        },
+        .Tint { parts: _, alt, func } => {
+            let out = func.run(v)
+            c.rgb(alt, out, depth + 1)
+        },
+        .Pattern(base) => if base is .Some(b) { c.rgb(b, v, depth + 1) } else { black },
+        .Blank => black,
+    }
+}
+
+/// The points a curve is kept in.
+const STEPS: u64 = 1025
+
+fn along(curves: Vec<f64>, which: u64, x: f64) -> f64 {
+    let f = x * (STEPS - 1).to_f64()
+    let i = least(f.floor().to_u64(), STEPS - 2)
+    let rest = f - i.to_f64()
+    let from = which * STEPS
+    curves[from + i] * (1.0 - rest) + curves[from + i + 1] * rest
+}
+
+fn tag_at(d: [u8], name: str) -> Option<u64> {
+    let tags = be(d, 128, 4)
+    for i in 0..least(tags, 100) {
+        let t = 132 + i * 12
+        if t + 12 > d.len() { break }
+        if std.bytes.eq(d[t..t + 4], std.bytes.of_str(name)) {
+            let at = be(d, t + 4, 4)
+            if at + 12 <= d.len() { return .Some(at) }
+        }
+    }
+    .None
+}
+
+fn fixed16(d: [u8], at: u64) -> f64 {
+    signed(be(d, at, 4), 32) / 65536.0
+}
+
+/// Adds the curve of a `curv` or `para` tag as `STEPS` points.
+fn read_curve(d: [u8], at: u64, mut out: Vec<f64>) -> bool {
+    let table = std.bytes.eq(d[at..at + 4], std.bytes.of_str("curv"))
+    if !table && !std.bytes.eq(d[at..at + 4], std.bytes.of_str("para")) { return false }
+    let count = if table { be(d, at + 8, 4) } else { 0 }
+    if count > 65536 || at + 12 + count * 2 > d.len() { return false }
+    let form = be(d, at + 8, 2)
+    let p: Vec<f64> = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if !table {
+        let numbers: u64 = match form {
+            0 => 1,
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => return false,
+        }
+        if at + 12 + numbers * 4 > d.len() { return false }
+        for i in 0..numbers { p[i] = fixed16(d, at + 12 + i * 4) }
+    }
+    for k in 0..STEPS {
+        let x = k.to_f64() / (STEPS - 1).to_f64()
+        let y: f64 = x
+        if table {
+            if count == 1 {
+                y = std.f64.pow(x, be(d, at + 12, 2).to_f64() / 256.0)
+            } else if count > 1 {
+                let f = x * (count - 1).to_f64()
+                let i = least(f.floor().to_u64(), count - 2)
+                let rest = f - i.to_f64()
+                y = (be(d, at + 12 + i * 2, 2).to_f64() * (1.0 - rest) + be(d, at + 14 + i * 2, 2).to_f64() * rest) / 65535.0
+            }
+        } else {
+            // g, a, b, c, d, e, f as the specification names them.
+            let g = p[0]
+            let base = std.f64.max(p[1] * x + p[2], 0.0)
+            if form == 0 {
+                y = std.f64.pow(x, g)
+            } else if form == 1 {
+                y = std.f64.pow(base, g)
+            } else if form == 2 {
+                y = std.f64.pow(base, g) + p[3]
+            } else if x >= p[4] {
+                y = std.f64.pow(base, g) + p[5]
+            } else {
+                y = p[3] * x + p[6]
+            }
+        }
+        out.push(if std.f64.is_finite(y) { between(y, 0.0, 1.0) } else { 0.0 })
+    }
+    true
+}
+
+/// A profile made of curves (grey) or curves and a matrix (red, green, blue). `.None` for other kinds, and for
+/// ones that are the screen's own colours anyway.
+fn toned(d: [u8], parts: u64) -> Option<Space> {
+    if d.len() < 132 || d.len() > 4_000_000 { return .None }
+    let curves: Vec<f64> = []
+    let matrix: Vec<f64> = []
+    let names: Vec<str> = if parts == 1 { ["kTRC"] } else { ["rTRC", "gTRC", "bTRC"] }
+    for name in names {
+        let found = tag_at(d, name)
+        let .Some(at) = found else { return .None }
+        if !read_curve(d, at, mut curves) { return .None }
+    }
+    let usual = true
+    for k in 0..parts {
+        // What half of full comes to in the screen's colours, and a quarter.
+        if (along(curves, k, 0.5) - 0.214).abs() > 0.004 || (along(curves, k, 0.25) - 0.0509).abs() > 0.003 { usual = false }
+    }
+    if parts == 3 {
+        let columns: Vec<f64> = []
+        for name in ["rXYZ", "gXYZ", "bXYZ"] {
+            let found = tag_at(d, name)
+            let .Some(at) = found else { return .None }
+            if at + 20 > d.len() { return .None }
+            for i in 0..3u64 { columns.push(fixed16(d, at + 8 + i * 4)) }
+        }
+        for row in 0..3u64 {
+            for column in 0..3u64 { matrix.push(columns[column * 3 + row]) }
+        }
+        let screen: [f64; 9] = [0.4361, 0.3851, 0.1431, 0.2225, 0.7169, 0.0606, 0.0139, 0.0971, 0.7142]
+        for i in 0..9u64 {
+            if (matrix[i] - screen[i]).abs() > 0.003 { usual = false }
+        }
+    }
+    if usual { return .None }
+    .Some(.Toned { curves, matrix, icc: d.to_vec() })
+}
+
+/// From Lab, whose white is taken for that of the print profiles (D50).
+fn lab_rgb(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
+    let fy = (l + 16.0) / 116.0
+    let fx = fy + a / 500.0
+    let fz = fy - b / 200.0
+    let x = 0.9642 * unlab(fx)
+    let y = unlab(fy)
+    let z = 0.8249 * unlab(fz)
+    xyz_rgb(x, y, z)
+}
+
+fn unlab(t: f64) -> f64 {
+    if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * 3.0 * (6.0 / 29.0) * (6.0 / 29.0) }
+}
+
+fn xyz_rgb(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let r = 3.1338561 * x - 1.6168667 * y - 0.4906146 * z
+    let g = -0.9787684 * x + 1.9161415 * y + 0.0334540 * z
+    let b = 0.0719453 * x - 0.2289914 * y + 1.4052427 * z
+    (curve_srgb(r), curve_srgb(g), curve_srgb(b))
+}
+
+fn curve_srgb(c: f64) -> f64 {
+    let x: f64 = if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { c }
+    if x <= 0.0031308 { 12.92 * x } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+/// An ICC profile with an `A2B0` table (`mft1` or `mft2`); others are not needed here.
+fn read_profile(d: [u8]) -> Option<Profile> {
+    if d.len() < 132 { return .None }
+    let pcs_lab = std.bytes.eq(d[20..24], std.bytes.of_str("Lab "))
+    let tags = be(d, 128, 4)
+    let at: u64 = 0
+    for i in 0..least(tags, 100) {
+        let t = 132 + i * 12
+        if t + 12 > d.len() { break }
+        if std.bytes.eq(d[t..t + 4], std.bytes.of_str("A2B0")) { at = be(d, t + 4, 4) }
+    }
+    if at == 0 || at + 52 > d.len() { return .None }
+    let wide = std.bytes.eq(d[at..at + 4], std.bytes.of_str("mft2"))
+    if !wide && !std.bytes.eq(d[at..at + 4], std.bytes.of_str("mft1")) { return .None }
+    let inputs = d[at + 8].to_u64()
+    let outputs = d[at + 9].to_u64()
+    let grid = d[at + 10].to_u64()
+    if inputs != 4 || outputs != 3 || grid < 2 || grid > 33 { return .None }
+    let in_size: u64 = if wide { be(d, at + 48, 2) } else { 256 }
+    let out_size: u64 = if wide { be(d, at + 50, 2) } else { 256 }
+    if in_size < 2 || in_size > 4096 || out_size < 2 || out_size > 4096 { return .None }
+    let count = inputs * in_size + grid * grid * grid * grid * outputs + outputs * out_size
+    let from = at + if wide { 52 } else { 48 }
+    let width: u64 = if wide { 2 } else { 1 }
+    if from + count * width > d.len() { return .None }
+    let data: Vec<u16> = []
+    for i in 0..count {
+        let v = be(d, from + i * width, width)
+        data.push(if wide { v.to_u16() } else { (v * 257).to_u16() })
+    }
+    .Some(Profile { inputs, grid, in_size, out_size, data, lab: pcs_lab })
+}
+
+fn Profile.curve(p: Profile, from: u64, size: u64, x: f64) -> f64 {
+    let f = x * (size - 1).to_f64()
+    let i = least(f.floor().to_u64(), size - 2)
+    let r = f - i.to_f64()
+    (p.data[from + i].to_f64() * (1.0 - r) + p.data[from + i + 1].to_f64() * r) / 65535.0
+}
+
+fn Profile.rgb(p: Profile, v: [f64; 4]) -> (f64, f64, f64) {
+    let base = [0u64; 4]
+    let rest = [0.0f64; 4]
+    for c in 0..4 {
+        let x = p.curve(c * p.in_size, p.in_size, v[c]) * (p.grid - 1).to_f64()
+        base[c] = least(x.floor().to_u64(), p.grid - 2)
+        rest[c] = x - base[c].to_f64()
+    }
+    let clut = 4 * p.in_size
+    let out = [0.0f64; 3]
+    for corner in 0..16u64 {
+        let weight: f64 = 1.0
+        let index: u64 = 0
+        for c in 0..4u64 {
+            let bit = (corner >> (3 - c)) & 1
+            weight *= if bit == 1 { rest[c] } else { 1.0 - rest[c] }
+            index = index * p.grid + base[c] + bit
+        }
+        if weight == 0.0 { continue }
+        for o in 0..3 { out[o] += weight * p.data[clut + index * 3 + o].to_f64() }
+    }
+    let after = clut + p.grid * p.grid * p.grid * p.grid * 3
+    for o in 0..3 { out[o] = p.curve(after + o * p.out_size, p.out_size, out[o] / 65535.0) * 65535.0 }
+    if p.lab {
+        lab_rgb(out[0] * 100.0 / 65280.0, out[1] / 256.0 - 128.0, out[2] / 256.0 - 128.0)
+    } else {
+        // XYZ, as 1.15 fixed point.
+        xyz_rgb(out[0] / 32768.0, out[1] / 32768.0, out[2] / 32768.0)
+    }
+}
+
+/// Reads a colour space: a name (perhaps of the page's resources) or an array.
+fn read_space(mut s: Src, mut c: Colors, id: pdf.ObjId, resources: Option<pdf.ObjId>, depth: u64) -> u64 {
+    if depth > 6 { return GRAY }
+    let r = s.resolve(id)
+    let named = s.name(r)
+    if named is .Some(n) {
+        if n == "DeviceGray" || n == "G" || n == "CalGray" { return GRAY }
+        if n == "DeviceRGB" || n == "RGB" || n == "CalRGB" { return RGB }
+        if n == "DeviceCMYK" || n == "CMYK" { return CMYK }
+        if n == "Pattern" { return c.add(.Pattern(.None)) }
+        if resources is .Some(res) {
+            let table = s.get(res, "ColorSpace")
+            if table is .Some(t) {
+                let found = s.get(t, n)
+                if found is .Some(x) { return read_space(mut s, mut c, x, .None, depth + 1) }
+            }
+        }
+        return GRAY
+    }
+    let items = s.items(r)
+    if items.len() == 0 { return GRAY }
+    let family = s.name(items[0]) ?? ""
+    if items.len() == 1 { return read_space(mut s, mut c, items[0], resources, depth + 1) }
+    if family == "CalGray" { return GRAY }
+    if family == "CalRGB" { return RGB }
+    if family == "ICCBased" {
+        let stream = s.resolve(items[1])
+        let n = (s.num_of(stream, "N") ?? 3.0).to_u64()
+        // Profiles are often named many times over: read each once.
+        let known: Option<u64> = c.known.get_cloned(stream)
+        if known is .Some(k) { return k }
+        let bytes = s.stream(stream)
+        if n == 1 || n == 3 {
+            let space: u64 = if n == 1 { GRAY } else { RGB }
+            if bytes is .Some(b) {
+                let got = toned(b.view_of(), n)
+                if got is .Some(t) { space = c.add(t.clone()) }
+            }
+            c.known.insert(stream, space)
+            return space
+        }
+        if bytes is .Some(b) {
+            let p = read_profile(b.view_of())
+            if p is .Some(x) {
+                if c.profiles.len() < 16 {
+                    c.profiles.push(x.clone())
+                    let space = c.add(.Cmyk(c.profiles.len() - 1))
+                    c.known.insert(stream, space)
+                    return space
+                }
+            }
+        }
+        return CMYK
+    }
+    if family == "Lab" {
+        let dict = s.resolve(items[1])
+        let white = s.nums_of(dict, "WhitePoint")
+        let range = s.nums_of(dict, "Range")
+        if range.len() < 4 { range = [-100.0, 100.0, -100.0, 100.0] }
+        return c.add(.Lab { white, range })
+    }
+    if family == "Indexed" || family == "I" {
+        if items.len() < 4 { return GRAY }
+        let base = read_space(mut s, mut c, items[1], resources, depth + 1)
+        let high = (s.num(items[2]) ?? 0.0).to_u64()
+        let table: Vec<u8> = []
+        let text = s.text(items[3])
+        if text is .Some(t) {
+            table = t.clone()
+        } else {
+            let bytes = s.stream(items[3])
+            if bytes is .Some(b) { table = b.clone() }
+        }
+        return c.add(.Indexed { base, high: least(high, 255), table })
+    }
+    if family == "Separation" || family == "DeviceN" {
+        if items.len() < 4 { return GRAY }
+        let parts: u64 = 1
+        if family == "Separation" {
+            let name = s.name(items[1]) ?? ""
+            if name == "None" { return c.add(.Blank) }
+        } else {
+            parts = s.items(items[1]).len()
+            if parts == 0 || parts > 32 { return GRAY }
+        }
+        let alt = read_space(mut s, mut c, items[2], resources, depth + 1)
+        let func = read_func(mut s, items[3], 0)
+        return c.add(.Tint { parts, alt, func })
+    }
+    if family == "Pattern" {
+        let base = read_space(mut s, mut c, items[1], resources, depth + 1)
+        return c.add(.Pattern(.Some(base)))
+    }
+    GRAY
+}
+
+/// `#rrggbb`.
+fn hex_colour(rgb: (f64, f64, f64)) -> str {
+    let out = "#"
+    for v in [rgb.0, rgb.1, rgb.2] {
+        let x: u64 = if v <= 0.0 { 0 } else if v >= 1.0 { 255 } else { (v * 255.0 + 0.5).floor().to_u64() }
+        let digits = "0123456789abcdef"
+        out.push(digits[x / 16..x / 16 + 1])
+        out.push(digits[x % 16..x % 16 + 1])
+    }
+    out
+}

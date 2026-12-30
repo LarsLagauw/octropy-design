@@ -1,0 +1,82 @@
+namespace design.canvas
+
+/// How far somebody is: for every writer, how many of its operations they have.
+pub struct Version {
+    pub ends: Map<u64, u64>
+}
+
+pub fn Version.new() -> Version {
+    Version { ends: Map.new() }
+}
+
+pub fn Version.end(v: Version, peer: u64) -> u64 {
+    let n: Option<u64> = v.ends.get_cloned(peer)
+    n ?? 0
+}
+
+pub fn Version.reach(mut v: Version, peer: u64, end: u64) {
+    if end > v.end(peer) { v.ends.insert(peer, end) }
+}
+
+/// Whether everything in `other` is in `v`.
+pub fn Version.includes(v: Version, other: Version) -> bool {
+    for p in other.ends.keys_view() {
+        if v.end(p) < other.end(p) { return false }
+    }
+    true
+}
+
+pub fn Version.merge(mut v: Version, other: Version) {
+    for p in other.ends.keys_view() {
+        v.reach(p, other.end(p))
+    }
+}
+
+pub fn Version.same(v: Version, other: Version) -> bool {
+    v.includes(other) && other.includes(v)
+}
+
+pub fn Version.encode(v: Version) -> Vec<u8> {
+    let peers: Vec<u64> = []
+    for p in v.ends.keys_view() { peers.push(p) }
+    peers.sort()
+    let out: Vec<u8> = []
+    put_num(mut out, peers.len())
+    for p in peers {
+        out.push_u64_le(p)
+        put_num(mut out, v.end(p))
+    }
+    out
+}
+
+/// Empty when the bytes are not a version.
+pub fn Version.decode(bytes: [u8]) -> Version {
+    let v = Version.new()
+    let at: u64 = 0
+    try {
+        let n = get_num(bytes, mut at)?
+        for _ in 0..n {
+            let peer = get_fixed(bytes, mut at)?
+            let end = get_num(bytes, mut at)?
+            v.reach(peer, end)
+        }
+    } catch {
+        _ => return Version.new(),
+    }
+    v
+}
+
+/// The version somebody is at who has all of these changes (the bytes of `Canvas.since`); nothing when they are not such bytes.
+pub fn blob_end(bytes: [u8]) -> Option<Version> {
+    let changes = try decode_changes(bytes)
+    let .Ok(list) = changes else { return .None }
+    let v = Version.new()
+    for c in list { v.reach(c.peer, c.start + c.len) }
+    .Some(v)
+}
+
+pub fn Version.copied(v: Version) -> Version {
+    let out = Version.new()
+    out.merge(v)
+    out
+}

@@ -1,0 +1,680 @@
+/// Changing a canvas. A thing to do is `[what, …]`; "=0" stands for the part that the first thing made.
+namespace design.canvas
+
+fn no(why: str) -> Failed {
+    Failed { why: why.clone() }
+}
+
+/// The path of a part at place `i`: "=n" is what thing n made; "…#…" asks for the body of a frame.
+fn path_at(thing: std.json.Value, i: u64, made: Vec<std.json.Value>) -> str fails { Failed } {
+    let got = word(thing, i)
+    let .Some(s) = got else { fail no("a word is missing") }
+    let cut: Option<u64> = try s.find("#")
+    let base: str = s[..cut ?? s.len()].clone()
+    if base.starts_with("=") {
+        let n: Option<u64> = try std.num.parse_u64(base[1..])
+        let .Some(k) = n else { fail no("made nothing") }
+        let other: Option<str> = if k < made.len() { made[k].as_str() } else { .None }
+        let .Some(x) = other else { fail no("made nothing") }
+        base = x.clone()
+    }
+    if cut is .Some(_) { base.push("#body") }
+    base
+}
+
+fn Canvas.part_at(c: Canvas, thing: std.json.Value, i: u64, made: Vec<std.json.Value>) -> Id fails { Failed } {
+    let path = path_at(thing, i, made)?
+    let body = path.ends_with("#body")
+    let bare: str = if body { path[..path.len() - 5].clone() } else { path.clone() }
+    let parsed = Id.parse(bare)
+    let .Some(id) = parsed else { fail no("no such part") }
+    let part = id
+    if body {
+        let found = c.body(id)
+        let .Some(b) = found else { fail no("a frame without a body") }
+        part = b
+    }
+    if !c.contains(part) { fail no("that part is gone") }
+    part
+}
+
+fn text_at_place(thing: std.json.Value, i: u64) -> str fails { Failed } {
+    let got = word(thing, i)
+    let .Some(s) = got else { fail no("a word is missing") }
+    s.clone()
+}
+
+fn first_element(move nodes: Vec<Node>) -> Option<Node> {
+    for i in 0..nodes.len() {
+        if !nodes[i].is_text() {
+            let got = try nodes.remove(i)
+            if got is .Ok(_) {
+                return match move got {
+                    .Ok(n) => .Some(n),
+                    .Err(_) => .None,
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Pictures and fonts written inside HTML become assets of the file.
+fn Canvas.pull(mut c: Canvas, html: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let out = ""
+    let rest = html.clone()
+    loop {
+        let found: Option<u64> = try rest.find(";base64,")
+        let .Some(i) = found else { break }
+        let end = i + 8
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=') { break }
+            end += 1
+        }
+        let before = rest[..i].clone()
+        let start: Option<u64> = try std.text.rfind(before, "data:")
+        let bytes: Option<Vec<u8>> = base64(rest[i + 8..end].clone())
+        if start is .Some(s) && bytes is .Some(data) {
+            out.push(rest[..s])
+            out.push("asset:")
+            let kind = rest[s + 5..i].clone()
+            out.push(c.log.keep(kind, data)?)
+        } else {
+            out.push(rest[..end])
+        }
+        rest = rest[end..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn Canvas.do_set(mut c: Canvas, thing: std.json.Value, made: Vec<std.json.Value>) fails { Failed } {
+    // A part inside a copy of a component: the copy keeps what is its own.
+    let whole = path_at(thing, 1, made)?
+    let cut: Option<u64> = try whole.find("/")
+    let inside: str = ""
+    let part = Id { peer: 0, counter: 0 }
+    if cut is .Some(at) {
+        inside = whole[at + 1..].clone()
+        let parsed = Id.parse(whole[..at].clone())
+        let .Some(id) = parsed else { fail no("no such part") }
+        if !c.contains(id) { fail no("that part is gone") }
+        part = id
+    } else {
+        part = c.part_at(thing, 1, made)?
+    }
+    let at = thing.at_view(2)
+    let .Some(given) = at else { fail no("no values") }
+    if !given.is_object() { fail no("no values") }
+    for pair in members(thing, 2) {
+        let key = pair.0.clone()
+        let value: std.json.Value = pair.1.clone()
+        let style = key.starts_with("$$")
+        if style && value is .Number(n) { value = .Str(n.text.clone()) }
+        if cut is .Some(_) {
+            if !style && value.is_null() && key == "own" {
+                let own = "o:$inside:"
+                for k in c.doc.state.keys(part) {
+                    if k.starts_with(own) { c.doc.remove(part, k) }
+                }
+                continue
+            }
+            let kept: std.json.Value = if value.is_null() {
+                .Null
+            } else if style {
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                items.push(std.json.Value.from_i64(1000))
+                items.push(text(value.as_str() ?? ""))
+                .List { items }
+            } else {
+                value.clone()
+            }
+            c.doc.set(part, "o:$inside:$key", kept)
+        } else if style {
+            let prop = key[1..].clone()
+            c.doc.set_style(part, prop, value.as_str())
+        } else if value.is_null() {
+            c.doc.remove(part, key)
+        } else {
+            let written = c.doc.state.text_of(part, key)
+            if written is .Some(t) && value is .Str(s) {
+                c.doc.retype(t, s)
+            } else {
+                c.doc.set(part, key, value)
+            }
+        }
+    }
+}
+
+fn Canvas.do_become(mut c: Canvas, part: Id, html: str) -> Id needs { std.sys.Fs } fails { Failed } {
+    let bin = c.top("bin")
+    let pulled = c.pull(html)?
+    let found = first_element(piece(pulled, c.inside(part)))
+    let .Some(node) = found else { fail no("no element") }
+    let same = node.kind == c.doc.state.kind(part)
+    // A component stays the same part, or its copies would lose it, also when it becomes another kind of element.
+    if same || (node.kind != "#use" && c.doc.state.get(part, "@data-o-component") is .Some(_)) {
+        if !same { c.doc.set(part, "k", text(node.kind)) }
+        c.doc.become_node(part, node, bin)
+        part
+    } else {
+        let spot = c.stands(part)?
+        let _ = c.doc.move_to(part, .In(bin), .None)
+        c.doc.put(.In(spot.0), .Some(spot.1), node)
+    }
+}
+
+/// A setting of a component gets another name, also where it is used and in every copy.
+fn Canvas.do_prop(mut c: Canvas, main: Id, old: str, new: str) fails { Failed } {
+    let parsed = try std.json.Value.parse(c.doc.state.get(main, "@data-o-props") ?? "")
+    let .Ok(value) = parsed else { fail no("that component has no settings") }
+    let .List { items } = value else { fail no("that component has no settings") }
+    let taken = false
+    for i in 0..items.len() {
+        let name: Option<str> = member(items[i], "name")
+        if name is .Some(n) && n == new { taken = true }
+    }
+    if new.is_empty() || new.contains(" ") || new.contains(":") || new.contains("=") || new.contains("!") || taken {
+        fail no("there is a setting with that name already, or it has a space in it")
+    }
+    let props: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let name: Option<str> = member(items[i], "name")
+        if name is .Some(n) && n == old {
+            let renamed = Object.new()
+            if items[i] is .Object { keys, values } {
+                for k in 0..keys.len() { renamed.set(keys[k], values[k].clone()) }
+            }
+            renamed.set("name", text(new))
+            props.push(renamed.value())
+        } else {
+            props.push(items[i].clone())
+        }
+    }
+    c.doc.set(main, "@data-o-props", text(std.json.encode(list(props))))
+    for n in c.doc.state.under(main) {
+        let bound: Option<str> = c.doc.state.get(n, "@data-o-bind")
+        if bound is .Some(bind) {
+            let now: Vec<str> = []
+            for b in bind.split(" ") {
+                let at: Option<u64> = try b.find(":")
+                if at is .Some(k) && b[k + 1..].clone() == old {
+                    let one = b[..k].clone()
+                    one.push(":")
+                    one.push(new)
+                    now.push(one)
+                } else {
+                    now.push(b.clone())
+                }
+            }
+            let joined = std.text.join(now, " ")
+            if joined != bind { c.doc.set(n, "@data-o-bind", text(joined)) }
+        }
+        let only: Option<str> = c.doc.state.get(n, "@data-o-if")
+        if only is .Some(want) {
+            let not = want.starts_with("!")
+            let rest: str = if not { want[1..].clone() } else { want.clone() }
+            let at: Option<u64> = try rest.find("=")
+            let name: str = rest[..at ?? rest.len()].clone()
+            if name == old {
+                let out: str = if not { "!" } else { "" }
+                out.push(new)
+                if at is .Some(k) { out.push(rest[k..]) }
+                c.doc.set(n, "@data-o-if", text(out))
+            }
+        }
+    }
+    let was = "p:"
+    was.push(old)
+    let now = "p:"
+    now.push(new)
+    let of = "$main"
+    for n in c.doc.state.all_parts() {
+        if !c.doc.state.says(n, "k", "#use") || !c.doc.state.says(n, "of", of) { continue }
+        let got: Option<str> = c.doc.state.get(n, was)
+        if got is .Some(v) {
+            c.doc.set(n, now, text(v))
+            c.doc.remove(n, was)
+        }
+    }
+}
+
+/// One thing to do; gives the part it made, when it made or concerns one.
+fn Canvas.one(mut c: Canvas, thing: std.json.Value, made: Vec<std.json.Value>) -> Option<Id> needs { std.sys.Fs } fails { Failed } {
+    let what = text_at_place(thing, 0)?
+    let place: Option<u64> = whole_number(thing, 2)
+    match what {
+        // ["set", part, { key: value or null }]: "name", "x", "@class", "$color", …
+        "set" => {
+            c.do_set(thing, made)?
+            .None
+        },
+        // ["fill", part, html]: what is in it.
+        "fill" => {
+            let path = path_at(thing, 1, made)?
+            let cut: Option<u64> = try path.find("/")
+            if cut is .Some(at) {
+                let parsed = Id.parse(path[..at].clone())
+                let .Some(copy) = parsed else { fail no("no such part") }
+                if !c.contains(copy) { fail no("that part is gone") }
+                let rest = path[at + 1..].clone()
+                let html = text_at_place(thing, 2)?
+                c.doc.set(copy, "o:$rest:inner", text(html))
+                return .None
+            }
+            let part = c.part_at(thing, 1, made)?
+            let bin = c.top("bin")
+            let kind = c.doc.state.kind(part)
+            let given = text_at_place(thing, 2)?
+            let html = c.pull(given)?
+            let nodes: Vec<Node> = if kind == "frame" { parse(html) } else { piece(html, kind) }
+            c.doc.fill(part, nodes, bin)
+            .None
+        },
+        // ["become", part, html]: the part itself.
+        "become" => {
+            let part = c.part_at(thing, 1, made)?
+            let html = text_at_place(thing, 2)?
+            let now = c.do_become(part, html)?
+            .Some(now)
+        },
+        // ["add", parent, place or null, html]: gives the last element of it.
+        "add" => {
+            let parent = c.part_at(thing, 1, made)?
+            let given = text_at_place(thing, 3)?
+            let html = c.pull(given)?
+            let at = place
+            let last: Option<Id> = .None
+            for node in piece(html, c.doc.state.kind(parent)) {
+                let new = c.doc.put(.In(parent), at, node)
+                if at is .Some(a) { at = .Some(a + 1) }
+                if !node.is_text() || last is .None { last = .Some(new) }
+            }
+            last
+        },
+        // ["frame", page, { name, x, y, w, h, … }, html, place]
+        "frame" => {
+            let page = c.part_at(thing, 1, made)?
+            let given = text_at_place(thing, 3)?
+            let html = c.pull(given)?
+            let frame = c.doc.frame(page, "Frame", html)
+            for pair in members(thing, 2) { c.doc.set(frame, pair.0, pair.1.clone()) }
+            let at: Option<u64> = whole_number(thing, 4)
+            if at is .Some(a) { let _ = c.doc.move_to(frame, .In(page), .Some(a)) }
+            .Some(frame)
+        },
+        // ["part", parent or null, kind, { values }]: a page, a token, a rule…
+        "part" => {
+            let kind = text_at_place(thing, 2)?
+            let parent: Place = if is_null(thing, 1) { Place.Top } else {
+                let up = c.part_at(thing, 1, made)?
+                Place.In(up)
+            }
+            let part = c.doc.part(parent, kind, .None)
+            for pair in members(thing, 3) { c.doc.set(part, pair.0, pair.1.clone()) }
+            .Some(part)
+        },
+        // ["move", part, parent or null, place or null]
+        "move" => {
+            let part = c.part_at(thing, 1, made)?
+            let parent: Place = if is_null(thing, 2) { Place.Top } else {
+                let up = c.part_at(thing, 2, made)?
+                Place.In(up)
+            }
+            if !c.doc.move_to(part, parent, whole_number(thing, 3)) { fail no("it cannot stand inside itself") }
+            .Some(part)
+        },
+        // ["before", part, parent, the part it comes before or null]
+        "before" => {
+            let part = c.part_at(thing, 1, made)?
+            let parent: Place = if is_null(thing, 2) { Place.Top } else {
+                let up = c.part_at(thing, 2, made)?
+                Place.In(up)
+            }
+            if is_null(thing, 3) {
+                if !c.doc.move_to(part, parent, .None) { fail no("it cannot stand inside itself") }
+            } else {
+                let other = c.part_at(thing, 3, made)?
+                let up: Option<Place> = c.doc.state.parent(other)
+                let .Some(holder) = up else { fail no("that part is gone") }
+                let kids = c.doc.state.kids_of(holder)
+                let at: u64 = 0
+                let mine: u64 = kids.len()
+                for i in 0..kids.len() {
+                    if kids[i] == other { at = i }
+                    if kids[i] == part { mine = i }
+                }
+                if part != other {
+                    if mine < at { at -= 1 }
+                    if !c.doc.move_to(part, holder, .Some(at)) { fail no("it cannot stand inside itself") }
+                }
+            }
+            .Some(part)
+        },
+        // ["copy", part, parent, place or null]: with everything in it.
+        "copy" => {
+            let from = c.part_at(thing, 1, made)?
+            let to = c.part_at(thing, 2, made)?
+            .Some(c.doc.double(from, to, whole_number(thing, 3)))
+        },
+        "bin" => {
+            let part = c.part_at(thing, 1, made)?
+            let spot = try c.stands(part)
+            if spot is .Ok(s) { c.doc.set(part, "was", text("${s.0} ${s.1}")) }
+            let bin = c.top("bin")
+            if !c.doc.move_to(part, .In(bin), .None) { fail no("it cannot be thrown away") }
+            .None
+        },
+        // ["home", part]: out of the bin, back to where it stood; or, when that is gone, in the part that is given.
+        "home" => {
+            let part = c.part_at(thing, 1, made)?
+            let bin = c.top("bin")
+            let parent: Option<Id> = .None
+            let at: Option<u64> = .None
+            let was: Option<str> = c.doc.state.get(part, "was")
+            if was is .Some(w) {
+                let cut: Option<u64> = try w.find(" ")
+                if cut is .Some(k) {
+                    let id = Id.parse(w[..k].clone())
+                    let n: Option<u64> = try std.num.parse_u64(w[k + 1..])
+                    if id is .Some(p) && n is .Some(x) && c.contains(p) && !c.doc.state.inside(p, bin) {
+                        parent = .Some(p)
+                        at = .Some(x)
+                    }
+                }
+            }
+            let target = Id { peer: 0, counter: 0 }
+            if parent is .Some(p) {
+                target = p
+            } else {
+                target = c.part_at(thing, 2, made)?
+            }
+            if !c.doc.move_to(part, .In(target), at) { fail no("it cannot stand inside itself") }
+            .Some(part)
+        },
+        // ["prop", component, name, new name]
+        "prop" => {
+            let main = c.part_at(thing, 1, made)?
+            let old = text_at_place(thing, 2)?
+            let new = text_at_place(thing, 3)?
+            c.do_prop(main, old, new)?
+            .None
+        },
+        // ["back", part, version]: as it was then.
+        "back" => {
+            let part = c.part_at(thing, 1, made)?
+            let bin = c.top("bin")
+            let version = text_at_place(thing, 2)?
+            let old = c.old(part, version)?
+            c.doc.return_to(old, part, bin)
+            .Some(part)
+        },
+        // ["words", text, from, how many, others]: letters in a piece of text.
+        "words" => {
+            let part = c.part_at(thing, 1, made)?
+            let found = c.doc.state.text_of(part, "t")
+            let .Some(t) = found else { fail no("that is no text") }
+            let from: Option<u64> = whole_number(thing, 2)
+            let many: Option<u64> = whole_number(thing, 3)
+            let .Some(a) = from else { fail no("where?") }
+            let .Some(b) = many else { fail no("how many?") }
+            let typed = text_at_place(thing, 4)?
+            if !c.doc.words(t, a, b, typed) { fail no("those letters are not there") }
+            .None
+        },
+        // ["forget", copy, "o:…"]: what the copy of a component changed by itself, everything that begins so.
+        "forget" => {
+            let part = c.part_at(thing, 1, made)?
+            let begin = text_at_place(thing, 2)?
+            for k in c.doc.state.keys(part) {
+                if k.starts_with(begin) && (k.starts_with("o") || k.starts_with("p")) && k.contains(":") { c.doc.remove(part, k) }
+            }
+            .None
+        },
+        // ["detach", copy]: it becomes ordinary layers.
+        "detach" => {
+            let part = c.part_at(thing, 1, made)?
+            let html = c.doc.state.outer(part, false)
+            let spot = c.stands(part)?
+            let found = first_element(piece(html, "body"))
+            let .Some(node) = found else { fail no("its component is gone") }
+            let bin = c.top("bin")
+            let _ = c.doc.move_to(part, .In(bin), .None)
+            .Some(c.doc.put(.In(spot.0), .Some(spot.1), node))
+        },
+        _ => fail no("$what?"),
+    }
+}
+
+/// Seals what was done. A step of the person here can be undone; an agent's cannot.
+fn Canvas.seal(mut c: Canvas, who: str) needs { std.sys.Clock } {
+    if who == "me" {
+        let made = c.doc.commit(now(), c.me)
+        if made is .Some(n) { c.history.record(n) }
+    } else {
+        let _ = c.doc.commit(now(), who)
+    }
+}
+
+/// Does a list of small things as one step to undo. Gives `{ made: [...], changed: {...} }`.
+/// `who` = "me" for the person here.
+pub fn Canvas.edit(mut c: Canvas, things: [std.json.Value], who: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    c.seal(c.me)
+    let made: Vec<std.json.Value> = []
+    let worked: Vec<Id> = []
+    for i in 0..things.len() {
+        // What is approved and then changed has to be looked at again.
+        let path: str = word(things[i], 1) ?? ""
+        let cut: u64 = 0
+        while cut < path.len() && path.byte(cut) != '/' && path.byte(cut) != '#' { cut += 1 }
+        let part: Option<Id> = Id.parse(path[..cut].clone())
+        if part is .Some(p) && c.contains(p) {
+            let frame: Option<Id> = c.frame_of(p)
+            let what: str = word(things[i], 0) ?? ""
+            if frame is .Some(f) && (p != f || what == "fill" || path.contains("#")) {
+                let status: str = c.doc.state.get(f, "status") ?? ""
+                if (status == "approved" || status == "implemented") && !worked.contains(f) { worked.push(f) }
+            }
+        }
+        let done = try c.one(things[i], made)
+        match done {
+            .Ok(id) => {
+                let shown: std.json.Value = if id is .Some(x) { text("$x") } else { .Null }
+                made.push(shown)
+            },
+            .Err(e) => {
+                // Half a step is no step: what was done of it is taken back, without a trace.
+                c.doc.rollback()
+                let _ = c.changed()
+                let why = std.json.encode(things[i])
+                why.push(": ")
+                why.push(e.why)
+                fail Failed { why }
+            },
+        }
+    }
+    for f in worked { c.doc.set(f, "status", .Str("review")) }
+    c.seal(who)
+    c.save()?
+    let out = Object.new()
+    out.set("made", list(made))
+    out.set("changed", c.changed())
+    out.value()
+}
+
+/// Takes over the HTML of a frame or part that somebody changed. What stands in a copy of a component is not
+/// changed there.
+pub fn Canvas.rewrite(mut c: Canvas, part: Id, html: str, who: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let frame = c.doc.state.says(part, "k", "frame")
+    let nodes: Vec<Node> = if frame { parse(html) } else { piece(html, c.inside(part)) }
+    let strange = c.doc.state.strange(nodes)
+    if strange is .Some(copy) {
+        let name: str = ""
+        let of: Option<Id> = Id.parse(c.doc.state.get(copy, "of") ?? "")
+        if of is .Some(m) { name = c.doc.state.get(m, "@data-o-component") ?? "" }
+        fail no("This changes something in a copy of the component “$name” ($copy). Change that copy by its settings, or the component itself.")
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(text(if frame { "fill" } else { "become" }))
+    items.push(text("$part"))
+    items.push(text(html))
+    let things: Vec<std.json.Value> = []
+    things.push(.List { items })
+    c.edit(things, who)?
+}
+
+/// Everything until it ends is one step to undo.
+pub fn Canvas.as_one(mut c: Canvas, on: bool) needs { std.sys.Clock } {
+    c.seal(c.me)
+    if c.history.grouping != on {
+        if on { c.history.grouping = true } else { c.history.group_end() }
+    }
+}
+
+/// Undoes the person's own newest step, or does it again. Gives `{ done, changed }`.
+pub fn Canvas.undo(mut c: Canvas, redo: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    c.seal(c.me)
+    let done = c.doc.step_back(mut c.history, redo, now(), c.me)
+    c.save()?
+    let out = Object.new()
+    out.set("done", flag(done))
+    out.set("changed", c.changed())
+    out.value()
+}
+
+/// A new name for a token goes everywhere the old one was used.
+pub fn Canvas.rename_token(mut c: Canvas, token: Id, name: str, who: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let got: Option<str> = c.doc.state.get(token, "name")
+    let .Some(old) = got else { fail no("no such token") }
+    for home in c.all(.None, "tokens") {
+        for t in c.all(.Some(home), "token") {
+            if t != token && c.doc.state.says(t, "name", name) { fail no("There is a token “$name” already.") }
+        }
+    }
+    let from = "var(--$old)"
+    let to = "var(--$name)"
+    let things: Vec<std.json.Value> = []
+    let rename = Object.new()
+    rename.set("name", text(name))
+    let first: Vec<std.json.Value> = []
+    first.push(text("set"))
+    first.push(text("$token"))
+    first.push(rename.value())
+    things.push(list(first))
+    for n in c.doc.state.all_parts() {
+        let new = Object.new()
+        for key in c.doc.state.keys(n) {
+            if c.doc.state.text_of(n, key) is .Some(_) { continue }
+            let value: Option<str> = c.doc.state.get(n, key)
+            let style = key.starts_with("$$")
+            if value is .Some(v) && v.contains(from) && (style || key != "name") { new.set(key, text(v.replace(from, to))) }
+        }
+        if !new.is_empty() {
+            let thing: Vec<std.json.Value> = []
+            thing.push(text("set"))
+            thing.push(text("$n"))
+            thing.push(new.value())
+            things.push(list(thing))
+        }
+    }
+    c.edit(things, who)?
+}
+
+/// The frame for components that stand in no design; made beside everything else when it is not there yet.
+pub fn Canvas.shelf(mut c: Canvas) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let pages = c.all(.None, "page")
+    for p in pages {
+        for f in c.all(.Some(p), "frame") {
+            if c.doc.state.says(f, "name", "Components") { return "$f" }
+        }
+    }
+    if pages.len() == 0 { fail no("no page") }
+    let page = pages[0]
+    let all = c.all(.Some(page), "frame")
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for i in 0..all.len() {
+        let right: f64 = (c.number(all[i], "x") ?? 0.0) + (c.number(all[i], "w") ?? 0.0)
+        let top: f64 = c.number(all[i], "y") ?? 0.0
+        if i == 0 || right > x { x = right }
+        if i == 0 || top < y { y = top }
+    }
+    if all.len() > 0 { x += 80.0 }
+    let html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{margin:0;padding:40px;display:flex;flex-direction:column;align-items:flex-start;gap:32px;font-family:Inter,sans-serif}</style></head><body></body></html>"
+    let values = Object.new()
+    values.set("name", text("Components"))
+    values.set("x", std.json.Value.from_f64(x))
+    values.set("y", std.json.Value.from_f64(y))
+    values.set("w", count(1000))
+    values.set("h", count(900))
+    let thing: Vec<std.json.Value> = []
+    thing.push(text("frame"))
+    thing.push(text("$page"))
+    thing.push(values.value())
+    thing.push(text(html))
+    let things: Vec<std.json.Value> = []
+    things.push(list(thing))
+    let made = c.edit(things, "me")?
+    // Said again with the next change.
+    c.top_again = true
+    let got = made.get_view("made")
+    let .Some(ids) = got else { return "" }
+    let first = ids.at_view(0)
+    let .Some(id) = first else { return "" }
+    id.as_str() ?? ""
+}
+
+/// Fills the first page from a folder with HTML files and a `frames.json` that says where each stands.
+pub fn Canvas.take_in(mut c: Canvas, folder: str) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let listed = read_text_file("$folder/frames.json")?
+    let parsed = try std.json.Value.parse(listed)
+    let .Ok(value) = parsed else { fail no("frames.json cannot be read") }
+    let .List { items } = value else { fail no("frames.json cannot be read") }
+    let first = c.top("page")
+    let page = "$first"
+    let made: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let got: Option<str> = member(items[i], "file")
+        let .Some(file) = got else { fail no("a frame without a file") }
+        let html = read_text_file("$folder/$file")?
+        let values = Object.new()
+        values.set("name", maybe(member(items[i], "title")))
+        for key in ["x", "y", "w", "h"] {
+            let n = items[i].get_view(key)
+            if n is .Some(x) { values.set(key, x.to_owned()) }
+        }
+        let thing: Vec<std.json.Value> = []
+        thing.push(text("frame"))
+        thing.push(text(page))
+        thing.push(values.value())
+        thing.push(text(html))
+        let _ = c.one(list(thing), made)?
+    }
+    c.save()?
+    c.sync()?
+}
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Failed } {
+    let got = try std.sys.Fs.read(path)
+    let .Ok(bytes) = got else { fail no("$path cannot be read") }
+    let read = try std.text.from_utf8_slice(bytes)
+    let .Ok(s) = read else { fail no("$path is not text") }
+    s.clone()
+}
+
+// ---- pictures and fonts ----
+
+/// Keeps a picture or font once, and gives its name.
+pub fn Canvas.keep(mut c: Canvas, kind: str, bytes: [u8]) -> str needs { std.sys.Fs } fails { Failed } {
+    c.log.keep(kind, bytes)?
+}
+
+/// The kind and bytes of one, if it is there and undamaged.
+pub fn Canvas.asset(c: Canvas, name: str) -> Option<(str, Vec<u8>)> needs { std.sys.Fs } {
+    c.log.asset(name)
+}
+
+pub fn Canvas.has(c: Canvas, name: str) -> bool {
+    c.log.has(name)
+}

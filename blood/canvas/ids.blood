@@ -1,0 +1,41 @@
+namespace design.canvas
+
+/// The name of a part or of one operation: the writer and how many it wrote before. Written "12@345" (counter, then writer).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Id {
+    pub peer: u64
+    pub counter: u64
+}
+
+impl std.Show for Id {
+    fn show(x: Self, mut s: str) {
+        s.push_u64(x.counter)
+        s.push("@")
+        s.push_u64(x.peer)
+    }
+}
+
+pub fn Id.parse(text: str) -> Option<Id> {
+    let at: Option<u64> = try text.find("@")
+    let .Some(i) = at else { return .None }
+    let counter: Option<u64> = try std.num.parse_u64(text[0..i])
+    let peer: Option<u64> = try std.num.parse_u64(text[i + 1..])
+    let .Some(c) = counter else { return .None }
+    let .Some(p) = peer else { return .None }
+    .Some(Id { peer: p, counter: c })
+}
+
+/// What went wrong, in words for the person or agent.
+pub struct Failed {
+    pub why: str
+}
+
+impl std.Show for Failed {
+    fn show(x: Self, mut s: str) {
+        s.push(x.why)
+    }
+}
+
+pub fn failed(why: str) -> Failed {
+    Failed { why: why.clone() }
+}

@@ -1,3 +1,0 @@
-# A plain Windows does not have Microsoft's C library, so it goes into the program.
-[target.'cfg(all(windows, target_env = "msvc"))']
-rustflags = ["-C", "target-feature=+crt-static"]

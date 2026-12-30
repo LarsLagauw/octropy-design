@@ -1,0 +1,194 @@
+/// What others did, and what they need of what was done here.
+namespace design.canvas
+
+pub fn Canvas.version(c: Canvas) -> Version {
+    c.doc.have.copied()
+}
+
+/// Everything somebody with this version does not have yet.
+pub fn Canvas.since(c: Canvas, theirs: Version) -> Vec<u8> {
+    c.doc.export(theirs)
+}
+
+/// What one side did since the two were the same.
+struct Side {
+    /// Per part and key, what it says now; in the order first written.
+    values: Vec<(Id, str, str)>
+    value_at: Map<str, u64>
+    /// Parts written or typed in, with the key.
+    touched: Vec<(Id, str)>
+    /// Thrown away: the part and where it stood.
+    thrown: Vec<(Id, Place)>
+}
+
+fn Canvas.side(c: Canvas, changes: Vec<u64>) -> Side {
+    let out = Side { values: [], value_at: Map.new(), touched: [], thrown: [] }
+    // For every part that moved: where it came from first, and where it went last.
+    let moves: Map<Id, (Place, Place)> = Map.new()
+    let s = c.doc.state
+    for n in changes {
+        for i in 0..c.doc.changes[n].ops.len() {
+            match c.doc.changes[n].ops[i] {
+                .Set { part, key, val } => {
+                    out.touched.push((part, key.clone()))
+                    let now: str = match val {
+                        .Remove => "",
+                        .Json(j) => std.json.encode(j),
+                        .NewText => "text",
+                        .Text(t) => s.letters(t),
+                    }
+                    let name = "$part $key"
+                    let at: Option<u64> = out.value_at.get_cloned(name)
+                    if at is .Some(k) {
+                        out.values[k] = (part, key.clone(), now)
+                    } else {
+                        out.value_at.insert(name, out.values.len())
+                        out.values.push((part, key.clone(), now))
+                    }
+                },
+                .Type { text, after: _, s: _ } => {
+                    let owner = s.owner(text)
+                    if owner is .Some(p) { out.touched.push((p, "t")) }
+                },
+                .Mark { text, runs: _, hidden: _ } => {
+                    let owner = s.owner(text)
+                    if owner is .Some(p) { out.touched.push((p, "t")) }
+                },
+                .Move { part, from, to, pos: _ } => {
+                    let had: Option<(Place, Place)> = moves.get_cloned(part)
+                    let first: Place = if had is .Some(m) { m.0 } else { from }
+                    moves.insert(part, (first, to))
+                },
+                .Make { up: _, pos: _ } => (),
+            }
+        }
+    }
+    for part in moves.keys_view() {
+        let got: Option<(Place, Place)> = moves.get_cloned(part)
+        let .Some(m) = got else { continue }
+        if m.1 is .In(to) && s.says(to, "k", "bin") && !(m.0 is .In(from) && s.says(from, "k", "bin")) {
+            out.thrown.push((part, m.0))
+        }
+    }
+    out
+}
+
+fn Canvas.what(c: Canvas, id: Id) -> str {
+    let s = c.doc.state
+    for key in ["name", "@data-o-name", "@data-o-component", "k"] {
+        let got: Option<str> = s.get(id, key)
+        if got is .Some(x) { return x.clone() }
+    }
+    ""
+}
+
+fn trimmed_key(key: str) -> str {
+    let from: u64 = 0
+    while from < key.len() && (key.byte(from) == '$' || key.byte(from) == '@') { from += 1 }
+    key[from..].clone()
+}
+
+/// Both changed the canvas since they were the same: what one threw away while the other worked on it comes back,
+/// and where both changed one value they are told.
+fn Canvas.both(mut c: Canvas, mine: Vec<u64>, theirs: Vec<u64>) -> Vec<str> {
+    let ours = c.side(mine)
+    let others = c.side(theirs)
+    let notes: Vec<str> = []
+    for round in 0..2 {
+        let thrown: Vec<(Id, Place)> = if round == 0 { ours.thrown.clone() } else { others.thrown.clone() }
+        let touched: Vec<(Id, str)> = if round == 0 { others.touched.clone() } else { ours.touched.clone() }
+        for t in thrown {
+            let hit = false
+            for w in touched {
+                if w.1 != "was" && c.doc.state.inside(w.0, t.0) {
+                    hit = true
+                    break
+                }
+            }
+            if hit && c.doc.move_to(t.0, t.1, .None) {
+                notes.push("“${c.what(t.0)}” was thrown away by one and changed by the other, so it is back.")
+            }
+        }
+    }
+    for v in ours.values {
+        if v.1 == "was" { continue }
+        let name = "${v.0} ${v.1}"
+        let at: Option<u64> = others.value_at.get_cloned(name)
+        if at is .Some(k) && others.values[k].2 != v.2 {
+            notes.push("You both changed “${trimmed_key(v.1)}” of “${c.what(v.0)}”. One of the two shows.")
+        }
+    }
+    notes.truncate(5)
+    notes
+}
+
+/// Takes in what somebody else did. Nobody's work gets lost: what one threw away while the other worked on it
+/// comes back, and when both changed one value, one of them shows and both are told. Gives what of the screen
+/// changes, and those notes.
+pub fn Canvas.take(mut c: Canvas, bytes: [u8]) -> (std.json.Value, Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    c.save()?
+    let parsed = try decode_changes(bytes)
+    let .Ok(list) = parsed else { fail no("what came in cannot be read") }
+    let ends: Vec<Id> = [Id { peer: x.peer, counter: x.start + x.len - 1 } for x in list if x.len > 0]
+    let before = c.doc.changes.len()
+    let _ = c.doc.add(list.clone())
+    // Their side is what came and what that was built on; ours is what they do not know of.
+    let sent: Vec<u64> = []
+    for id in ends {
+        let at = c.doc.change_of(id)
+        if at is .Some(n) { sent.push(n) }
+    }
+    let known = c.doc.known_to(sent)
+    let mine: Vec<u64> = []
+    let theirs: Vec<u64> = []
+    for n in c.doc.order {
+        if n < before && !known[n] { mine.push(n) }
+        if n >= before && known[n] { theirs.push(n) }
+    }
+    let notes: Vec<str> = if mine.len() == 0 || theirs.len() == 0 { [] } else { c.both(mine, theirs) }
+    c.save()?
+    (c.changed(), notes)
+}
+
+/// Every picture and font that is used, with the part it is used in.
+fn Canvas.assets_used(c: Canvas) -> Vec<(Id, str)> {
+    let s = c.doc.state
+    let out: Vec<(Id, str)> = []
+    for n in s.all_parts() {
+        for key in s.keys(n) {
+            let got: Option<str> = s.get(n, key)
+            let .Some(value) = got else { continue }
+            if key == "asset" && value.len() == 64 {
+                out.push((n, value.clone()))
+                continue
+            }
+            if !value.contains("asset:") { continue }
+            let pieces = value.split("asset:")
+            for i in 1..pieces.len() {
+                if pieces[i].len() >= 64 && pieces[i].is_char_boundary(64) { out.push((n, pieces[i][..64].clone())) }
+            }
+        }
+    }
+    out
+}
+
+/// Pictures and fonts that are used here, but whose bytes are not in the file yet.
+pub fn Canvas.missing(c: Canvas) -> Vec<str> {
+    let out: Vec<str> = []
+    for used in c.assets_used() {
+        if !c.has(used.1) && !out.contains(used.1) { out.push(used.1.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The frames that show this picture or font.
+pub fn Canvas.using(c: Canvas, asset: str) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for used in c.assets_used() {
+        if used.1 != asset { continue }
+        let frame: Option<Id> = c.frame_of(used.0)
+        if frame is .Some(f) && !out.contains(f) { out.push(f) }
+    }
+    out
+}

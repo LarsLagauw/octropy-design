@@ -1,0 +1,415 @@
+/// Adobe Type 1 fonts (the FontFile of a PDF, as TeX makes them): their encrypted part and their charstrings.
+namespace design.pdf
+
+struct Type1 {
+    glyphs: Vec<Vec<u8>>
+    named: Map<str, u64>
+    subrs: Vec<Vec<u8>>
+    /// Glyph name of each code.
+    codes: Vec<str>
+    matrix: Mat
+}
+
+/// The two ciphers of the format are the same but for the key.
+fn decrypt(data: [u8], key: u64, skip: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let r = key
+    for i in 0..data.len() {
+        let c = data[i].to_u64()
+        let plain = (c ^ (r >> 8)) & 255
+        r = ((c + r) * 52845 + 22719) & 0xFFFF
+        if i >= skip { out.push(plain.to_u8()) }
+    }
+    out
+}
+
+/// Where `what` stands next, from `at`.
+fn find(d: [u8], at: u64, what: str) -> Option<u64> {
+    let w: [u8] = std.bytes.of_str(what)
+    let n = w.len()
+    if n == 0 || d.len() < n { return .None }
+    let i = at
+    while i + n <= d.len() {
+        if d[i] == w[0] && std.bytes.eq(d[i..i + n], w) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn Type1.parse(data: [u8]) -> Option<Type1> {
+    // Files of their own come in numbered pieces.
+    let plain: Vec<u8> = []
+    if data.len() > 6 && data[0] == 128 {
+        let p: u64 = 0
+        while p + 6 <= data.len() && data[p] == 128 && data[p + 1] != 3 {
+            let size = std.bytes.load_u32_le(data, p + 2).to_u64()
+            let end = least(p + 6 + size, data.len())
+            plain.push_bytes(data[p + 6..end])
+            p = end
+        }
+    } else {
+        plain.push_bytes(data)
+    }
+    read_type1(plain.view_of())
+}
+
+fn read_type1(d: [u8]) -> Option<Type1> {
+    let f = Type1 { glyphs: [], named: Map.new(), subrs: [], codes: [], matrix: Mat.of(0.001, 0.0, 0.0, 0.001, 0.0, 0.0) }
+    let found = find(d, 0, "eexec")
+    let .Some(e) = found else { return .None }
+    let clear: view [u8] = d[..e]
+    f.read_matrix(clear)
+    f.read_encoding(clear)
+    let p = e + 5
+    while p < d.len() && is_space(d[p]) { p += 1 }
+    let hex = p + 4 <= d.len()
+    for i in 0..4 {
+        if hex && hex_value(d[p + i]) is .None { hex = false }
+    }
+    let secret: Vec<u8> = if hex { unhex(d[p..]) } else { d[p..].to_vec() }
+    let inner = decrypt(secret.view_of(), 55665, 4)
+    f.read_private(inner.view_of())
+    if f.glyphs.len() == 0 { return .None }
+    .Some(f)
+}
+
+fn Type1.read_matrix(mut f: Type1, d: [u8]) {
+    let found = find(d, 0, "/FontMatrix")
+    let .Some(at) = found else { return }
+    let s = Scan { at: at + 11 }
+    if s.next(d) is .Val(v) && v is .Arr(items) && items.len() == 6 {
+        let n: Vec<f64> = []
+        for x in items { n.push(x.num() ?? 0.0) }
+        if n[0] != 0.0 || n[1] != 0.0 { f.matrix = Mat.from(n) }
+    }
+}
+
+fn Type1.read_encoding(mut f: Type1, d: [u8]) {
+    let found = find(d, 0, "/Encoding")
+    let .Some(at) = found else {
+        f.codes = code_names(STANDARD)
+        return
+    }
+    let s = Scan { at: at + 9 }
+    let first = s.token(d)
+    if first is .Op(o) && o == "StandardEncoding" {
+        f.codes = code_names(STANDARD)
+        return
+    }
+    f.codes = Vec.filled(256, "-")
+    // `dup <code> /<name> put`, up to `readonly` or `def`.
+    let code: Option<u64> = .None
+    let name: Option<str> = .None
+    loop {
+        match s.token(d) {
+            .Eof => break,
+            .Val(v) => {
+                if v is .Num(n) { code = .Some(n.to_u64()) }
+                if v is .Name(x) { name = .Some(x.clone()) }
+            },
+            .Op(o) => {
+                if o == "put" {
+                    if code is .Some(c) && name is .Some(n) && c < 256 { f.codes[c] = n.clone() }
+                    code = .None
+                    name = .None
+                } else if o == "readonly" || o == "def" {
+                    break
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// `<length> RD <bytes>`: the bytes, and where they end. The word for RD varies.
+fn counted(d: [u8], at: u64) -> Option<(Vec<u8>, u64)> {
+    let s = Scan { at }
+    let size = s.token(d)
+    let n: u64 = match size {
+        .Val(.Num(v)) => v.to_u64(),
+        _ => return .None,
+    }
+    let word = s.token(d)
+    if !(word is .Op(_)) { return .None }
+    let from = s.at + 1
+    if from > d.len() || n > d.len() - from { return .None }
+    .Some((d[from..from + n].to_vec(), from + n))
+}
+
+fn Type1.read_private(mut f: Type1, d: [u8]) {
+    let skip: u64 = 4
+    let iv = find(d, 0, "/lenIV")
+    if iv is .Some(at) {
+        let s = Scan { at: at + 6 }
+        if s.token(d) is .Val(v) && v is .Num(n) { skip = n.to_u64() }
+    }
+    let subrs = find(d, 0, "/Subrs")
+    if subrs is .Some(at) {
+        let s = Scan { at: at + 6 }
+        let many: u64 = 0
+        if s.token(d) is .Val(v) && v is .Num(n) { many = least(n.to_u64(), 20_000) }
+        f.subrs = Vec.filled(many, [])
+        for _ in 0..many {
+            let dup = find(d, s.at, "dup")
+            let .Some(p) = dup else { break }
+            let t = Scan { at: p + 3 }
+            let index: u64 = match t.token(d) {
+                .Val(.Num(v)) => v.to_u64(),
+                _ => break,
+            }
+            let got = counted(d, t.at)
+            let .Some(x) = got else { break }
+            if index < many { f.subrs[index] = decrypt(x.0.view_of(), 4330, skip) }
+            s.at = x.1
+        }
+    }
+    let chars = find(d, 0, "/CharStrings")
+    let .Some(at) = chars else { return }
+    let p = at + 12
+    // Up to the `begin` of the dictionary.
+    let begin = find(d, p, "begin")
+    if begin is .Some(b) { p = b + 5 }
+    let s = Scan { at: p }
+    while f.glyphs.len() < 20_000 {
+        match s.token(d) {
+            .Val(.Name(name)) => {
+                let got = counted(d, s.at)
+                let .Some(x) = got else { break }
+                f.named.insert(name.clone(), f.glyphs.len())
+                f.glyphs.push(decrypt(x.0.view_of(), 4330, skip))
+                s.at = x.1
+            },
+            .Op(o) => if o == "end" { break },
+            .Eof => break,
+            _ => (),
+        }
+    }
+}
+
+struct Run1 {
+    stack: Vec<f64>
+    other: Vec<f64>
+    pen: Pen
+    width: f64
+    side: f64
+    flex: Vec<(f64, f64)>
+    flexing: bool
+    done: bool
+    steps: u64
+}
+
+fn Run1.take(mut r: Run1) -> f64 {
+    let got = try r.stack.pop()
+    match got {
+        .Ok(v) => v,
+        .Err(_) => 0.0,
+    }
+}
+
+fn Run1.move_by(mut r: Run1, dx: f64, dy: f64) {
+    if r.flexing {
+        r.pen.x += dx
+        r.pen.y += dy
+    } else {
+        r.pen.move_to(r.pen.x + dx, r.pen.y + dy)
+    }
+}
+
+/// The outline and the width of the glyph with this name, in thousandths.
+fn Type1.glyph(f: Type1, name: str) -> Option<(Vec<Cmd>, f64)> {
+    let at: Option<u64> = f.named.get_cloned(name)
+    let .Some(g) = at else { return .None }
+    let r = f.run(g, 0)
+    let m = f.matrix
+    let thousand = Mat.of(m.a * 1000.0, m.b * 1000.0, m.c * 1000.0, m.d * 1000.0, m.e * 1000.0, m.f * 1000.0)
+    .Some((turned(r.0, thousand), r.1 * thousand.a))
+}
+
+fn Type1.run(f: Type1, gid: u64, depth: u64) -> (Vec<Cmd>, f64) {
+    let r = Run1 { stack: [], other: [], pen: Pen.new(), width: 0.0, side: 0.0, flex: [], flexing: false, done: false, steps: 0 }
+    if gid < f.glyphs.len() { f.execute(mut r, f.glyphs[gid].view_of(), depth) }
+    r.pen.close()
+    (r.pen.out.clone(), r.width)
+}
+
+fn Type1.execute(f: Type1, mut r: Run1, code: [u8], depth: u64) {
+    let i: u64 = 0
+    while i < code.len() && !r.done {
+        r.steps += 1
+        if r.steps > 100_000 || r.stack.len() > 96 {
+            r.done = true
+            return
+        }
+        let b = code[i]
+        i += 1
+        if b >= 32 {
+            if b <= 246 {
+                r.stack.push(b.to_f64() - 139.0)
+            } else if b <= 250 {
+                r.stack.push((b.to_f64() - 247.0) * 256.0 + be(code, i, 1).to_f64() + 108.0)
+                i += 1
+            } else if b <= 254 {
+                r.stack.push(-(b.to_f64() - 251.0) * 256.0 - be(code, i, 1).to_f64() - 108.0)
+                i += 1
+            } else {
+                r.stack.push(signed(be(code, i, 4), 32))
+                i += 4
+            }
+            continue
+        }
+        match b {
+            13 => {
+                let w = r.take()
+                let sb = r.take()
+                r.width = w
+                r.side = sb
+                r.pen.x = sb
+                r.pen.y = 0.0
+                r.stack.truncate(0)
+            },
+            9 => r.pen.close(),
+            21 => {
+                let y = r.take()
+                let x = r.take()
+                r.move_by(x, y)
+                r.stack.truncate(0)
+            },
+            22 => {
+                let x = r.take()
+                r.move_by(x, 0.0)
+                r.stack.truncate(0)
+            },
+            4 => {
+                let y = r.take()
+                r.move_by(0.0, y)
+                r.stack.truncate(0)
+            },
+            5 => {
+                let y = r.take()
+                let x = r.take()
+                r.pen.line(x, y)
+                r.stack.truncate(0)
+            },
+            6 => {
+                let x = r.take()
+                r.pen.line(x, 0.0)
+                r.stack.truncate(0)
+            },
+            7 => {
+                let y = r.take()
+                r.pen.line(0.0, y)
+                r.stack.truncate(0)
+            },
+            8 => {
+                if r.stack.len() >= 6 {
+                    r.pen.curve(r.stack[0], r.stack[1], r.stack[2], r.stack[3], r.stack[4], r.stack[5])
+                }
+                r.stack.truncate(0)
+            },
+            30 => {
+                if r.stack.len() >= 4 { r.pen.curve(0.0, r.stack[0], r.stack[1], r.stack[2], r.stack[3], 0.0) }
+                r.stack.truncate(0)
+            },
+            31 => {
+                if r.stack.len() >= 4 { r.pen.curve(r.stack[0], 0.0, r.stack[1], r.stack[2], 0.0, r.stack[3]) }
+                r.stack.truncate(0)
+            },
+            10 => {
+                if r.stack.len() == 0 || depth >= 10 { continue }
+                let n = r.take().to_u64()
+                if n < f.subrs.len() { f.execute(mut r, f.subrs[n].view_of(), depth + 1) }
+            },
+            11 => return,
+            14 => r.done = true,
+            12 => {
+                let op: u8 = if i < code.len() { code[i] } else { 0 }
+                i += 1
+                f.rare(mut r, op, depth)
+            },
+            _ => r.stack.truncate(0),
+        }
+    }
+}
+
+fn Type1.rare(f: Type1, mut r: Run1, op: u8, depth: u64) {
+    match op {
+        12 => {
+            let b = r.take()
+            let a = r.take()
+            r.stack.push(if b == 0.0 { 0.0 } else { a / b })
+        },
+        7 => {
+            let _ = r.take()
+            let wx = r.take()
+            let sy = r.take()
+            let sx = r.take()
+            r.width = wx
+            r.side = sx
+            r.pen.x = sx
+            r.pen.y = sy
+            r.stack.truncate(0)
+        },
+        16 => {
+            let which = r.take().to_u64()
+            let n = r.take().to_u64()
+            let args: Vec<f64> = []
+            for _ in 0..least(n, 16) { args.push(r.take()) }
+            if which == 1 {
+                r.flexing = true
+                r.flex = []
+            } else if which == 2 {
+                if r.flex.len() < 7 { r.flex.push((r.pen.x, r.pen.y)) }
+            } else if which == 0 && r.flex.len() == 7 {
+                r.flexing = false
+                let p = r.flex.clone()
+                r.pen.begin()
+                r.pen.push(.C(p[1].0, p[1].1, p[2].0, p[2].1, p[3].0, p[3].1))
+                r.pen.push(.C(p[4].0, p[4].1, p[5].0, p[5].1, p[6].0, p[6].1))
+                r.pen.x = p[6].0
+                r.pen.y = p[6].1
+                // The `pop`s that follow get the end point back.
+                r.other = [p[6].1, p[6].0]
+            } else {
+                r.other = []
+                for x in args { r.other.push(x) }
+            }
+        },
+        17 => {
+            let got = try r.other.pop()
+            r.stack.push(match got {
+                .Ok(v) => v,
+                .Err(_) => 0.0,
+            })
+        },
+        33 => {
+            let y = r.take()
+            let x = r.take()
+            r.pen.x = x
+            r.pen.y = y
+        },
+        6 => {
+            // An accented letter made of two others.
+            if r.stack.len() >= 5 && depth < 2 {
+                let achar = r.take().to_u64()
+                let bchar = r.take().to_u64()
+                let ady = r.take()
+                let adx = r.take()
+                let asb = r.take()
+                if achar < 256 && bchar < 256 {
+                    let names = code_names(STANDARD)
+                    let base: Option<u64> = f.named.get_cloned(names[bchar])
+                    if base is .Some(g) {
+                        for c in f.run(g, depth + 1).0 { r.pen.push(c) }
+                    }
+                    let mark: Option<u64> = f.named.get_cloned(names[achar])
+                    if mark is .Some(g) {
+                        let drawn = f.run(g, depth + 1)
+                        for c in turned(drawn.0, Mat.of(1.0, 0.0, 0.0, 1.0, adx - asb + r.side, ady)) { r.pen.push(c) }
+                    }
+                }
+            }
+            r.done = true
+        },
+        _ => r.stack.truncate(0),
+    }
+}

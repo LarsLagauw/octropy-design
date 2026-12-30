@@ -1,0 +1,117 @@
+/// Linux: GTK and WebKitGTK, in linux.c. As on the Mac, what the system says is put in a list, and the program is called to
+/// take it, so that nothing of the program runs from inside a call of its own.
+namespace design.host
+
+@target(os: "linux")
+pub extern service Gtk {
+    fn begin(list: u64, trying: bool) = "design_gtk_begin"
+    fn run() = "design_gtk_run"
+    fn post() = "design_gtk_post"
+    fn quit() = "design_gtk_quit"
+    fn copy(from: u64, mut into: [u8]) = "design_gtk_copy"
+    fn open_main(name: std.ffi.CStr, url: std.ffi.CStr) = "design_gtk_open_main"
+    fn open_player(name: std.ffi.CStr, url: std.ffi.CStr) = "design_gtk_open_player"
+    fn open_studio() = "design_gtk_open_studio"
+    fn close(view: i32) = "design_gtk_close"
+    fn load(view: i32, url: std.ffi.CStr) = "design_gtk_load"
+    fn eval(view: i32, script: std.ffi.CStr) = "design_gtk_eval"
+    fn ask_eval(view: i32, script: std.ffi.CStr, tag: u64) = "design_gtk_ask_eval"
+    fn title(text: std.ffi.CStr) = "design_gtk_title"
+    fn theme(look: std.ffi.CStr, dark: bool) = "design_gtk_theme"
+    fn window(what: std.ffi.CStr) = "design_gtk_window"
+    fn front() = "design_gtk_front"
+    fn fullscreen() = "design_gtk_fullscreen"
+    fn choose(tag: u64, mode: i32, name: std.ffi.CStr, kinds: std.ffi.CStr) = "design_gtk_choose"
+    fn respond(task: u64, status: i64, kind: std.ffi.CStr, policy: std.ffi.CStr, body: [u8]) = "design_gtk_respond"
+    fn studio_size(width: f64, height: f64, scale: f64) = "design_gtk_studio_size"
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64) = "design_gtk_snapshot"
+    fn pdf(w: f64, h: f64, tag: u64) = "design_gtk_pdf"
+    fn after(ms: u64, tag: u64) = "design_gtk_after"
+    fn watch(fd: i32, write: bool) = "design_gtk_watch"
+    fn unwatch(fd: i32, write: bool) = "design_gtk_unwatch"
+    fn trash(path: std.ffi.CStr) -> bool = "design_gtk_trash"
+    fn open_web(url: std.ffi.CStr) = "design_gtk_open_web"
+    fn folder(which: i32, mut into: [u8]) -> u64 = "design_gtk_folder"
+    fn born(path: std.ffi.CStr) -> u64 = "design_gtk_born"
+    fn later(ctx: u64) = "design_gtk_later"
+}
+
+/// The list of events, to make `Linux` with.
+pub fn open_gtk() -> u64 { waiting() }
+
+priv fn heard(h: u64, kind: i32, number: u64, at: u64, length: u64) needs { Gtk } {
+    let data: Vec<u8> = Vec.filled(length, 0)
+    if length > 0 { Gtk.copy(at, mut data.items.slice_mut(0, length)) }
+    if enqueue(h, c_event(kind, number, move data)) { Gtk.post() }
+}
+
+@target(os: "linux")
+@c_fn("design_linux_event")
+pub fn linux_event(list: u64, kind: i32, number: u64, at: u64, length: u64) {
+    provide { Gtk } {
+        heard(list, kind, number, at, length)
+    }
+}
+
+/// A folder the system names, if it names one.
+priv fn gtk_folder(which: i32) -> Option<str> needs { Gtk } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    let n = Gtk.folder(which, mut room.items.slice_mut(0, 4096))
+    if n == 0 || n > 4096 { return .None }
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(room[i]) }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+/// The menu bar is the Mac's alone, and Linux has no magnifying glass to pick a colour from the screen with.
+pub layer Linux(queue: u64): Host needs { Gtk } {
+    fn begin(trying: bool) { Gtk.begin(queue, trying) }
+    fn run(app: u64) {
+        keep_app(queue, app)
+        Gtk.run()
+    }
+    fn app() -> u64 { kept_app(queue) }
+    fn take() -> Vec<Event> { taken(queue) }
+    fn open_main(name: str, url: str) { provide { std.mem.Arena } { Gtk.open_main(c_of(name), c_of(url)) } }
+    fn open_player(name: str, url: str) { provide { std.mem.Arena } { Gtk.open_player(c_of(name), c_of(url)) } }
+    fn open_studio() { Gtk.open_studio() }
+    fn close(view: View) { Gtk.close(view_number(view)) }
+    fn load(view: View, url: str) { provide { std.mem.Arena } { Gtk.load(view_number(view), c_of(url)) } }
+    fn eval(view: View, script: str) { provide { std.mem.Arena } { Gtk.eval(view_number(view), c_of(script)) } }
+    fn ask_eval(view: View, script: str, tag: u64) { provide { std.mem.Arena } { Gtk.ask_eval(view_number(view), c_of(script), tag) } }
+    fn title(text: str) { provide { std.mem.Arena } { Gtk.title(c_of(text)) } }
+    fn theme(look: str, dark: bool) { provide { std.mem.Arena } { Gtk.theme(c_of(look), dark) } }
+    fn window(what: str) { provide { std.mem.Arena } { Gtk.window(c_of(what)) } }
+    fn front() { Gtk.front() }
+    fn fullscreen() { Gtk.fullscreen() }
+    fn menus(spec: std.json.Value, name: str, version: str) {}
+    fn choose(what: Choose, tag: u64) {
+        provide { std.mem.Arena } {
+            let (mode, name, kinds) = asked_for(what)
+            Gtk.choose(tag, mode, c_of(name), c_of(kinds))
+        }
+    }
+    fn sample_colour(tag: u64) { if enqueue(queue, Event.Colour { tag: tag, hex: Option<str>.None }) { Gtk.post() } }
+    fn respond(task: u64, status: i64, kind: str, policy: str, body: [u8]) {
+        provide { std.mem.Arena } { Gtk.respond(task, status, c_of(kind), c_of(policy), body) }
+    }
+    fn studio_size(width: f64, height: f64, scale: f64) { Gtk.studio_size(width, height, scale) }
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64) { Gtk.snapshot(x, y, w, h, width, tag) }
+    fn pdf(x: f64, y: f64, w: f64, h: f64, tag: u64) { Gtk.pdf(w, h, tag) }
+    fn after(ms: u64, tag: u64) { Gtk.after(ms, tag) }
+    fn watch(fd: i32, write: bool) { Gtk.watch(fd, write) }
+    fn unwatch(fd: i32, write: bool) { Gtk.unwatch(fd, write) }
+    fn trash(path: str) -> bool { provide { std.mem.Arena } { Gtk.trash(c_of(path)) } }
+    fn open_web(url: str) { provide { std.mem.Arena } { Gtk.open_web(c_of(url)) } }
+    fn folders(home: str, name: str) -> (str, str) {
+        let documents = gtk_folder(0) ?? "$home/Documents"
+        let data = gtk_folder(1) ?? "$home/.local/share"
+        ("$documents/$name", "$data/$name")
+    }
+    fn font_folders(home: str) -> Vec<str> { ["/usr/share/fonts", "/usr/local/share/fonts", "$home/.fonts", "$home/.local/share/fonts"] }
+    fn born(path: str) -> u64 { provide { std.mem.Arena } { Gtk.born(c_of(path)) } }
+    fn later(ctx: u64) { Gtk.later(ctx) }
+    fn quit() { Gtk.quit() }
+    fn outside(may: bool) {}
+    fn bridge(path: str, word: str) -> u64 { 0 }
+}

@@ -1,0 +1,105 @@
+/// Shown text: each glyph goes to the page's words, or is drawn when the font draws with content of its own.
+namespace design.pdf
+
+/// `Tj`, `TJ`, `'` and `"`.
+fn Interp.show_text(mut it: Interp, mut st: Stream) {
+    if st.args.len() == 0 || st.gs.font == 0 { return }
+    let last = st.args[st.args.len() - 1].clone()
+    match last {
+        .Str(text) => it.glyphs(text, mut st),
+        .Arr(items) => {
+            for x in items {
+                match x {
+                    .Str(text) => it.glyphs(text, mut st),
+                    .Num(n) => {
+                        // Thousandths of the size, to the left (or down, for upright writing).
+                        let shift = -n / 1000.0 * st.gs.size
+                        let f = st.gs.font - 1
+                        if it.fonts[f].composite && it.fonts[f].cmap.vertical {
+                            st.tm = st.tm.then(Mat.of(1.0, 0.0, 0.0, 1.0, 0.0, shift))
+                        } else {
+                            st.tm = st.tm.then(Mat.of(1.0, 0.0, 0.0, 1.0, shift * st.gs.squeeze, 0.0))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+fn Interp.glyphs(mut it: Interp, text: Vec<u8>, mut st: Stream) {
+    let f = st.gs.font - 1
+    let composite = it.fonts[f].composite
+    let type3 = it.fonts[f].type3
+    let vertical = composite && it.fonts[f].cmap.vertical
+    let i: u64 = 0
+    while i < text.len() {
+        if it.steps == 0 { return }
+        it.steps -= 1
+        let code: u64 = text[i].to_u64()
+        let used: u64 = 1
+        if composite {
+            let got = it.fonts[f].cmap.take(text.view_of(), i)
+            code = got.0
+            used = got.1
+        }
+        i += used
+        let glyph = it.fonts[f].glyph(code, it.names)
+        let size = st.gs.size
+        let m = st.gs.ctm.then(st.tm).then(Mat.of(size * st.gs.squeeze, 0.0, 0.0, size, 0.0, st.gs.rise))
+        let w0 = glyph.width / 1000.0
+        if vertical { m = m.then(Mat.of(1.0, 0.0, 0.0, 1.0, -w0 / 2.0, -0.88)) }
+        let spacing = st.gs.char_space
+        if code == 32 && used == 1 { spacing += st.gs.word_space }
+        if it.hidden == 0 {
+            if type3 {
+                if st.gs.mode != 3 && st.gs.mode != 7 { it.glyph_content(f, code, m, st) }
+            } else {
+                let t = m.then(Mat.of(0.001, 0.0, 0.0, 0.001, 0.0, 0.0))
+                if st.gs.mode != 3 && st.gs.mode != 7 {
+                    let colour = it.text_colour(st.gs)
+                    let name = it.fonts[f].name.clone()
+                    it.words.add(name, it.fonts[f].id, code, glyph, t, colour)
+                }
+                if st.gs.mode >= 4 && st.text_clip.len() < 100_000 {
+                    for c in turned(glyph.cmds, t) { st.text_clip.push(c) }
+                }
+            }
+        }
+        if vertical {
+            st.tm = st.tm.then(Mat.of(1.0, 0.0, 0.0, 1.0, 0.0, -size + spacing))
+        } else {
+            st.tm = st.tm.then(Mat.of(1.0, 0.0, 0.0, 1.0, (w0 * size + spacing) * st.gs.squeeze, 0.0))
+        }
+    }
+}
+
+fn Interp.text_colour(it: Interp, gs: State) -> (u8, u8, u8, u8) {
+    // Lines only, or filled with nothing: then the colour of the line is what is seen.
+    let lines = gs.mode == 1 || gs.mode == 5 || (gs.mode == 2 || gs.mode == 6) && it.alpha_of_paint(gs.fill) == 0.0
+    let paint = if lines { gs.stroke.clone() } else { gs.fill.clone() }
+    let alpha = byte_of(it.alpha_of_paint(paint))
+    if it.colors.spaces[paint.space] is .Pattern(_) { return (0, 0, 0, alpha) }
+    let c = it.colour(paint)
+    (byte_of(c.0), byte_of(c.1), byte_of(c.2), alpha)
+}
+
+/// A glyph of a Type 3 font is content of its own.
+fn Interp.glyph_content(mut it: Interp, f: u64, code: u64, m: Mat, st: Stream) {
+    if it.depth >= MOST_DEPTH { return }
+    let name = if code < it.fonts[f].codes.len() { it.fonts[f].codes[code].clone() } else { "" }
+    let found: Option<pdf.ObjId> = it.fonts[f].procs.get_cloned(name)
+    let .Some(proc) = found else { return }
+    let bytes = it.src.stream(proc)
+    let .Some(content) = bytes else { return }
+    let resources: Option<pdf.ObjId> = st.resources
+    if it.fonts[f].resources is .Some(own) { resources = .Some(own) }
+    let gs = st.gs.clone()
+    gs.ctm = m.then(it.fonts[f].matrix)
+    let inner = Stream.new(resources, gs)
+    it.depth += 1
+    it.run(content.view_of(), mut inner)
+    it.depth -= 1
+}

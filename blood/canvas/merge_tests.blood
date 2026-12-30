@@ -1,0 +1,186 @@
+namespace design.canvas
+
+// Writers that change the same canvas at random, apart and together: whatever the order things arrive in, those who
+// have the same changes must see the same.
+
+priv fn pick(mut r: std.rand.Rng, list: Vec<Id>) -> Id {
+    list[r.below(list.len())]
+}
+
+/// One random change: a few operations of the kinds there are.
+priv fn scribble(mut d: Doc, mut h: History, mut r: std.rand.Rng, box: Id) {
+    let parts = d.state.under(box)
+    let texts: Vec<Id> = []
+    for p in parts {
+        if d.state.text_of(p, "t") is .Some(_) { texts.push(p) }
+    }
+    for _ in 0..1 + r.below(4) {
+        let here = d.state.under(box)
+        let one = pick(mut r, here)
+        match r.below(8) {
+            0 => {
+                let at: Option<u64> = .Some(r.below(3))
+                let _ = d.part(.In(one), "div", at)
+            },
+            1 => {
+                let text = d.part(.In(one), "#text", .None)
+                d.value(text, "t", .Some(.Str("some words here")))
+            },
+            2 => {
+                let other = pick(mut r, here)
+                if one != box { let _ = d.move_to(one, .In(other), .Some(r.below(4))) }
+            },
+            3 => d.set(one, "@title", .Str(if r.below(2) == 0 { "a" } else { "b" })),
+            4 => d.set_style(one, if r.below(2) == 0 { "color" } else { "top" }, .Some("${r.below(9)}")),
+            5 => if texts.len() > 0 {
+                let t = pick(mut r, texts)
+                let now = d.state.get(t, "t") ?? ""
+                let n = chars_of(now)
+                let from = r.below(n + 1)
+                let many = r.below(std.num.min<u64>(n - from, 4) + 1)
+                let got = d.state.text_of(t, "t")
+                if got is .Some(x) { let _ = d.words(x, from, many, if r.below(3) == 0 { "" } else { "xy" }) }
+            },
+            6 => if texts.len() > 0 {
+                let t = pick(mut r, texts)
+                d.value(t, "t", .Some(.Str(if r.below(2) == 0 { "other words now" } else { "some more words here" })))
+            },
+            _ => d.remove(one, "@title"),
+        }
+    }
+    let made = d.commit(100, "w")
+    if made is .Some(n) { h.record(n) }
+}
+
+priv fn send(mut from: Doc, mut to: Doc, upto: Version) {
+    let blob = from.export(upto)
+    let got = try decode_changes(blob)
+    assert got is .Ok(_)
+    if got is .Ok(list) { let _ = to.add(list.clone()) }
+}
+
+priv fn catch_up(mut from: Doc, mut to: Doc) {
+    let had = to.have.copied()
+    send(mut from, mut to, had)
+}
+
+priv fn picture(d: Doc) -> str {
+    let out = ""
+    for c in d.state.kids_of(.Top) { drawn(d.state, c, mut out) }
+    out
+}
+
+/// As after closing and opening the file: what was read cannot be taken back.
+priv fn reopened(d: Doc) -> Doc {
+    let again = Doc.new(d.peer)
+    let got = try decode_changes(d.export(Version.new()))
+    assert got is .Ok(_)
+    if got is .Ok(list) { again.load(list.clone()) }
+    again
+}
+
+/// The same changes taken in from nothing must give the same as what grew bit by bit.
+priv fn afresh(d: Doc) -> str {
+    let fresh = Doc.new(99)
+    let got = try decode_changes(d.export(Version.new()))
+    assert got is .Ok(_)
+    if got is .Ok(list) { let _ = fresh.add(list.clone()) }
+    picture(fresh)
+}
+
+priv fn a_game(seed: u64, rounds: u64) {
+    let r = std.rand.seeded(seed)
+    let a = Doc.new(11)
+    let box = a.part(.Top, "box", .None)
+    let text = a.part(.In(box), "#text", .None)
+    a.value(text, "t", .Some(.Str("the first words")))
+    let _ = a.commit(1, "w")
+    let b = Doc.new(22)
+    let c = Doc.new(33)
+    catch_up(mut a, mut b)
+    catch_up(mut a, mut c)
+    let ha = History.new()
+    let hb = History.new()
+    let hc = History.new()
+    for _ in 0..rounds {
+        match r.below(3) {
+            0 => scribble(mut a, mut ha, mut r, box),
+            1 => scribble(mut b, mut hb, mut r, box),
+            _ => scribble(mut c, mut hc, mut r, box),
+        }
+        match r.below(12) {
+            0 => catch_up(mut a, mut b),
+            1 => catch_up(mut b, mut a),
+            2 => catch_up(mut b, mut c),
+            3 => catch_up(mut c, mut a),
+            // Everything again, also what is known already.
+            4 => send(mut a, mut c, Version.new()),
+            5 => { let _ = a.step_back(mut ha, r.below(3) == 0, 100, "w") },
+            6 => { let _ = b.step_back(mut hb, r.below(3) == 0, 100, "w") },
+            7 => {
+                c = reopened(c)
+                hc = History.new()
+            },
+            _ => (),
+        }
+    }
+    for _ in 0..2 {
+        catch_up(mut a, mut b)
+        catch_up(mut b, mut c)
+        catch_up(mut c, mut a)
+        catch_up(mut a, mut c)
+        catch_up(mut c, mut b)
+        catch_up(mut b, mut a)
+    }
+    assert a.pending.len() == 0 && b.pending.len() == 0 && c.pending.len() == 0
+    assert a.have.same(b.have) && b.have.same(c.have)
+    let seen = picture(a)
+    assert picture(b) == seen
+    assert picture(c) == seen
+    assert afresh(a) == seen
+}
+
+test "writers that change at random end up with the same" {
+    for seed in 0..40 {
+        a_game(seed, 60)
+    }
+}
+
+/// Undoing everything gets back to the start, and doing it all again to the end.
+priv fn there_and_back(seed: u64) {
+    let r = std.rand.seeded(seed)
+    let d = Doc.new(5)
+    let box = d.part(.Top, "box", .None)
+    let text = d.part(.In(box), "#text", .None)
+    d.value(text, "t", .Some(.Str("the first words")))
+    let _ = d.commit(1, "w")
+    let h = History.new()
+    let states: Vec<str> = [picture(d)]
+    for _ in 0..25 {
+        let before = h.done.len()
+        scribble(mut d, mut h, mut r, box)
+        if h.done.len() > before { states.push(picture(d)) }
+    }
+    // A step that changed nothing to see is passed over, so go by what is seen.
+    let at = states.len() - 1
+    while d.step_back(mut h, false, 100, "w") {
+        let now = picture(d)
+        while at > 0 && states[at] != now { at -= 1 }
+        assert states[at] == now
+    }
+    assert picture(d) == states[0]
+    while d.step_back(mut h, true, 100, "w") {}
+    assert picture(d) == states[states.len() - 1]
+    for _ in 0..2 {
+        while d.step_back(mut h, false, 100, "w") {}
+        assert picture(d) == states[0]
+        while d.step_back(mut h, true, 100, "w") {}
+        assert picture(d) == states[states.len() - 1]
+    }
+}
+
+test "undo goes all the way back and redo all the way forward" {
+    for seed in 100..160 {
+        there_and_back(seed)
+    }
+}

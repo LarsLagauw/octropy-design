@@ -1,0 +1,212 @@
+/// PDF import: of each page its drawing as SVG, its text as text, and its fonts as fonts that a browser knows.
+namespace design.pdf
+
+const UNREADABLE: str = "This PDF cannot be read. It may be damaged, or need a password."
+/// The most that all pages together come to; pages after that are left out.
+const MOST_OUT: u64 = 150_000_000
+
+/// What one page comes to.
+struct Sheet {
+    w: u64
+    h: u64
+    svg: str
+    css: str
+    html: str
+}
+
+/// The first `most` pages of a PDF, and how many more there are: `{ more, pages: [{ w, h, svg, css, html }] }`.
+/// `w`, `h`: the size in dots of the screen (96 to the inch). `svg`: the drawing without its letters. `html`: the text as
+/// real text, run by run. `css`: a font for each face, made of exactly its letters.
+pub fn read(bytes: [u8], most: u64) -> std.json.Value fails { design.canvas.Failed } {
+    let opened = open(bytes.to_vec())
+    let .Some(x) = opened else { fail design.canvas.failed(UNREADABLE) }
+    let pages = x.1.clone()
+    if pages.len() == 0 { fail design.canvas.failed("There are no pages in it.") }
+    let it = Interp.new(x.0)
+    let out: Vec<std.json.Value> = []
+    let size: u64 = 0
+    for i in 0..least(pages.len(), most) {
+        let sheet = it.page(pages[i])
+        size += sheet.svg.len() + sheet.css.len() + sheet.html.len()
+        if size > MOST_OUT && out.len() > 0 { break }
+        let one = design.canvas.Object.new()
+        one.set("w", design.canvas.count(sheet.w))
+        one.set("h", design.canvas.count(sheet.h))
+        one.set("svg", design.canvas.text(sheet.svg))
+        one.set("css", design.canvas.text(sheet.css))
+        one.set("html", design.canvas.text(sheet.html))
+        out.push(one.value())
+    }
+    let all = design.canvas.Object.new()
+    all.set("more", design.canvas.count(pages.len() - out.len()))
+    all.set("pages", design.canvas.list(out))
+    all.value()
+}
+
+/// Reads the file's table of objects and its pages. A file that cannot be read as it stands (damaged, or locked
+/// without a password) is first written anew.
+fn open(move data: Vec<u8>) -> Option<(Src, Vec<pdf.PageInfo>)> {
+    let again = rebuild_needed(data.view_of())
+    if again {
+        let made = rebuild(data.view_of())
+        if made is .Some(x) {
+            let second = parse(x.clone())
+            if second is .Some(found) { return .Some((found.0.clone(), found.1.clone())) }
+        }
+    }
+    parse(data)
+}
+
+/// Whether the file's own table fails: it cannot be followed to a first page.
+fn rebuild_needed(data: [u8]) -> bool {
+    let parsed = try pdf.parse_doc(data)
+    let .Ok(x) = parsed else { return true }
+    let doc = x.clone()
+    let found = try pdf.collect_pages(data, mut doc)
+    let .Ok(pages) = found else { return true }
+    if pages.len() == 0 { return true }
+    let first = try pdf.get_obj(data, mut doc, pages[0].obj_num)
+    !(first is .Ok(_))
+}
+
+fn parse(move data: Vec<u8>) -> Option<(Src, Vec<pdf.PageInfo>)> {
+    let parsed = try pdf.parse_doc(data.view_of())
+    match parsed {
+        .Ok(x) => {
+            let doc = x.clone()
+            let found = try pdf.collect_pages(data.view_of(), mut doc)
+            match found {
+                .Ok(pages) => .Some((Src { data, doc, left: BUDGET }, pages.clone())),
+                .Err(_) => .None,
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn Interp.new(move src: Src) -> Interp {
+    let it = Interp { src, colors: Colors.new(), svg: Svg.new(1.0, 1.0), words: Words.new(), names: Names.new(), fonts: [], font_ids: Map.new(), programs: Map.new(), off: [], steps: 0, depth: 0, hidden: 0 }
+    it.layers()
+    it
+}
+
+/// Which layers the file has switched off.
+fn Interp.layers(mut it: Interp) {
+    let root = it.src.doc.root_ref
+    let .Some(at) = root else { return }
+    let got = try pdf.get_obj(it.src.data.view_of(), mut it.src.doc, at.0)
+    let .Ok(catalog) = got else { return }
+    let properties = it.src.get(catalog, "OCProperties")
+    let .Some(p) = properties else { return }
+    let view = it.src.get(p, "D")
+    let .Some(d) = view else { return }
+    if it.src.name_of(d, "BaseState") == "OFF" {
+        let on: Vec<pdf.ObjId> = []
+        for x in it.src.items_of(d, "ON") { on.push(it.src.resolve(x)) }
+        for x in it.src.items_of(p, "OCGs") {
+            let g = it.src.resolve(x)
+            if !on.contains(g) && it.off.len() < 1000 { it.off.push(g) }
+        }
+    }
+    for x in it.src.items_of(d, "OFF") {
+        let g = it.src.resolve(x)
+        if it.off.len() < 1000 { it.off.push(g) }
+    }
+}
+
+/// A rectangle written as two corners, sides in order.
+fn corners(n: Vec<f64>) -> Option<Box4> {
+    if n.len() != 4 { return .None }
+    for i in 0..4 {
+        if !std.f64.is_finite(n[i]) || n[i].abs() > 1000000.0 { return .None }
+    }
+    .Some(Box4 { x0: std.f64.min(n[0], n[2]), y0: std.f64.min(n[1], n[3]), x1: std.f64.max(n[0], n[2]), y1: std.f64.max(n[1], n[3]) })
+}
+
+/// A box of the page, its own or the one it has from above.
+fn Interp.page_box(mut it: Interp, page: pdf.ObjId, key: str, above: Option<pdf.ObjId>) -> Option<Box4> {
+    let found = it.src.get(page, key)
+    if found is .None {
+        if above is .Some(a) { found = .Some(it.src.resolve(a)) }
+    }
+    let .Some(x) = found else { return .None }
+    corners(it.src.nums(x))
+}
+
+fn Interp.page(mut it: Interp, info: pdf.PageInfo) -> Sheet {
+    let got = try pdf.get_obj(it.src.data.view_of(), mut it.src.doc, info.obj_num)
+    let .Ok(page) = got else { return Sheet { w: 794, h: 1123, svg: "", css: "", html: "" } }
+    let media: Box4 = it.page_box(page, "MediaBox", info.inh_mediabox) ?? Box4 { x0: 0.0, y0: 0.0, x1: 612.0, y1: 792.0 }
+    let area = media
+    let crop = it.page_box(page, "CropBox", info.inh_cropbox)
+    if crop is .Some(c) {
+        let both = c.meet(media)
+        if both.x1 > both.x0 && both.y1 > both.y0 { area = both }
+    }
+    let turn = (it.src.num_of(page, "Rotate") ?? 0.0)
+    if it.src.written(page, "Rotate") is .None {
+        if info.inh_rotate is .Some(r) { turn = r.to_f64() }
+    }
+    let quarter: u64 = ((std.f64.floor(turn / 90.0 + 0.5) % 4.0 + 4.0) % 4.0).to_u64()
+    let wide = area.x1 - area.x0
+    let high = area.y1 - area.y0
+    if quarter % 2 == 1 {
+        let swap = wide
+        wide = high
+        high = swap
+    }
+    if wide <= 0.0 || high <= 0.0 {
+        wide = 595.0
+        high = 842.0
+    }
+    wide = std.f64.min(std.f64.max(wide, 1.0), 14400.0)
+    high = std.f64.min(std.f64.max(high, 1.0), 14400.0)
+    let ctm = match quarter {
+        1 => Mat.of(0.0, 1.0, 1.0, 0.0, -area.y0, -area.x0),
+        2 => Mat.of(-1.0, 0.0, 0.0, 1.0, area.x1, -area.y0),
+        3 => Mat.of(0.0, -1.0, -1.0, 0.0, area.y1, area.x1),
+        _ => Mat.of(1.0, 0.0, 0.0, -1.0, -area.x0, area.y1),
+    }
+    let resources = it.src.get(page, "Resources")
+    if resources is .None {
+        if info.inh_resources is .Some(r) { resources = .Some(it.src.resolve(r)) }
+    }
+    let content = it.contents(page)
+    it.svg = Svg.new(wide, high)
+    it.words = Words.new()
+    it.steps = MOST_STEPS
+    it.src.left = BUDGET
+    it.depth = 0
+    it.hidden = 0
+    let stream = Stream.new(resources, State.new(ctm))
+    it.run(content.view_of(), mut stream)
+    it.hidden = 0
+    for x in it.src.items_of(page, "Annots") {
+        let annot = it.src.resolve(x)
+        if it.steps > 0 { it.annotation(annot, ctm, resources) }
+    }
+    let svg = it.svg.finish()
+    Sheet { w: (wide * PX + 0.5).floor().to_u64(), h: (high * PX + 0.5).floor().to_u64(), svg, css: it.words.css(), html: it.words.html() }
+}
+
+/// The content of a page: one stream, or several that are one.
+fn Interp.contents(mut it: Interp, page: pdf.ObjId) -> Vec<u8> {
+    let found = it.src.get(page, "Contents")
+    let .Some(c) = found else { return [] }
+    let parts: Vec<pdf.ObjId> = []
+    if it.src.at(c) is .Array { .. } {
+        parts = it.src.items(c)
+    } else {
+        parts.push(c)
+    }
+    let out: Vec<u8> = []
+    for p in parts {
+        if out.len() > MAX_STREAM { break }
+        let bytes = it.src.stream(p)
+        if bytes is .Some(b) {
+            for i in 0..b.len() { out.push(b[i]) }
+            out.push('\n')
+        }
+    }
+    out
+}

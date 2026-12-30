@@ -1,0 +1,24 @@
+/// What of the Mac layer can be checked without a window.
+namespace design.host
+
+/// The program's own functions are not there in this package's tests.
+@c_fn("design_pump")
+pub fn pump_stand_in(list: u64) {}
+@c_fn("design_work")
+pub fn work_stand_in(ctx: u64) {}
+
+test "shortcuts of the page as the Mac wants them" {
+    let k = shortcut("CmdOrCtrl+Shift+Z")
+    assert k is .Some(_)
+    if k is .Some(s) { assert s.key == "z" && s.mask == COMMAND | SHIFT }
+    if shortcut("Alt+KeyL") is .Some(s) { assert s.key == "l" && s.mask == OPTION } else { assert false }
+    if shortcut("CmdOrCtrl+Digit1") is .Some(s) { assert s.key == "1" } else { assert false }
+    if shortcut("CmdOrCtrl+Backspace") is .Some(s) { assert s.key == "\u{8}" } else { assert false }
+    assert shortcut("Ctrl+Shift+?").is_none() && shortcut("CmdOrCtrl+Shift+>").is_none()
+}
+
+test "every shortcut in the page's menu bar" {
+    // As web/commands.js asks for them. Those with >, < and ? had none in 0.2.0 either.
+    let all: [str; 63] = ["Alt+KeyA", "Alt+KeyD", "Alt+KeyH", "Alt+KeyL", "Alt+KeyS", "Alt+KeyV", "Alt+KeyW", "Alt+N", "Alt+Shift+KeyA", "Alt+Slash", "CmdOrCtrl+,", "CmdOrCtrl+-", "CmdOrCtrl+.", "CmdOrCtrl+0", "CmdOrCtrl+=", "CmdOrCtrl+Alt+A", "CmdOrCtrl+Alt+Backslash", "CmdOrCtrl+Alt+C", "CmdOrCtrl+Alt+Enter", "CmdOrCtrl+Alt+F", "CmdOrCtrl+Alt+G", "CmdOrCtrl+Alt+J", "CmdOrCtrl+Alt+K", "CmdOrCtrl+Alt+L", "CmdOrCtrl+Alt+R", "CmdOrCtrl+Alt+T", "CmdOrCtrl+Alt+V", "CmdOrCtrl+B", "CmdOrCtrl+D", "CmdOrCtrl+Digit1", "CmdOrCtrl+F", "CmdOrCtrl+G", "CmdOrCtrl+I", "CmdOrCtrl+K", "CmdOrCtrl+L", "CmdOrCtrl+N", "CmdOrCtrl+O", "CmdOrCtrl+Q", "CmdOrCtrl+Shift+A", "CmdOrCtrl+Shift+C", "CmdOrCtrl+Shift+Digit7", "CmdOrCtrl+Shift+Digit8", "CmdOrCtrl+Shift+E", "CmdOrCtrl+Shift+G", "CmdOrCtrl+Shift+H", "CmdOrCtrl+Shift+K", "CmdOrCtrl+Shift+L", "CmdOrCtrl+Shift+R", "CmdOrCtrl+Shift+U", "CmdOrCtrl+Shift+V", "CmdOrCtrl+Shift+X", "CmdOrCtrl+Shift+Z", "CmdOrCtrl+U", "CmdOrCtrl+W", "CmdOrCtrl+Y", "CmdOrCtrl+Z", "CmdOrCtrl+[", "CmdOrCtrl+]", "Ctrl+Alt+KeyH", "Ctrl+Alt+KeyT", "Ctrl+Alt+KeyV", "Ctrl+C", "Shift+Alt+N"]
+    for i in 0..63 { assert shortcut(all[i]).is_some() }
+}

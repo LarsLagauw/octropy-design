@@ -1,0 +1,727 @@
+/// Canvases that several people have. Each has the whole file; what one changes goes to the others, and what was changed while
+/// they were apart goes over as soon as they meet. Here is only who gets what: net.blood brings it there.
+///
+/// A message is the length of its heading (u32), the heading in JSON, and bytes. `hello`: these canvases we share, and how far
+/// I am. `changes`: what you did not have. `want`: pictures I miss. `asset`: one of them. `stop`: no longer shared. `ask`: a
+/// comment by somebody who may not change anything else. Every heading says `v`: the version of this talk. Design up to 0.2.0
+/// spoke another, whose canvases cannot be taken in: it is told so, and nothing of it is read.
+namespace design.app
+
+priv const TALK: u64 = 2
+/// How an older Design is told: it shows this as a canvas that is offered.
+priv const UPDATE: str = "Please update Octropy Design: this friend has a newer one, and designing together needs the same"
+
+struct Shared {
+    id: str
+    path: str
+    name: str
+    /// What I may do: "edit", "comment" or "look".
+    role: str
+    /// What others may do in my copy.
+    with: Vec<(str, str)>
+}
+
+struct Offer {
+    id: str
+    name: str
+    role: str
+    from: str
+}
+
+/// How far a friend is with a canvas, as long as the line stands.
+struct Theirs {
+    id: str
+    friend: str
+    version: design.canvas.Version
+}
+
+/// What this computer remembers of working together.
+pub struct Shares {
+    file: str
+    canvases: Vec<Shared>
+    offers: Vec<Offer>
+    online: Vec<str>
+    theirs: Vec<Theirs>
+    /// Who asked for a picture that I miss myself: (name of it, friend).
+    wanted: Vec<(str, str)>
+    /// Friends with an older Design, told so already.
+    old: Vec<str>
+}
+
+/// A letter in a test, instead of the network.
+pub struct Letter {
+    to: str
+    bytes: Vec<u8>
+    blip: bool
+}
+
+priv fn role_of(v: std.json.Value) -> str {
+    let r = v.as_str() ?? ""
+    if r == "edit" || r == "comment" || r == "look" { r } else { "look" }
+}
+
+priv fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+    }
+    out
+}
+
+fn Shares.load(file: str) -> Shares needs { Sys } {
+    let t = Shares { file: file.clone(), canvases: [], offers: [], online: [], theirs: [], wanted: [], old: [] }
+    let read = try std.sys.Fs.read(file)
+    if read is .Ok(b) {
+        let all = parsed_bytes(b)
+        for m in members(at(all, "canvases")) {
+            let with: Vec<(str, str)> = []
+            for w in members(at(m.1, "with")) { with.push((w.0.clone(), role_of(w.1))) }
+            t.canvases.push(Shared { id: m.0.clone(), path: word(m.1, "path"), name: word(m.1, "name"), role: word(m.1, "role"), with: with })
+        }
+        for m in members(at(all, "offers")) {
+            t.offers.push(Offer { id: m.0.clone(), name: word(m.1, "name"), role: word(m.1, "role"), from: word(m.1, "from") })
+        }
+    }
+    t
+}
+
+priv fn roles(with: Vec<(str, str)>) -> std.json.Value {
+    let o = design.canvas.Object.new()
+    for w in with { o.set(w.0, text(w.1)) }
+    o.value()
+}
+
+fn Shares.save(t: Shares) needs { Sys } fails { design.canvas.Failed } {
+    let canvases = design.canvas.Object.new()
+    for c in t.canvases {
+        canvases.set(c.id, object([("path", text(c.path)), ("name", text(c.name)), ("role", text(c.role)), ("with", roles(c.with))]))
+    }
+    let offers = design.canvas.Object.new()
+    for o in t.offers {
+        offers.set(o.id, object([("name", text(o.name)), ("role", text(o.role)), ("from", text(o.from))]))
+    }
+    make_folder(folder_of(t.file))?
+    let new = "${t.file}.new"
+    write_file(new, std.bytes.of_str(object([("canvases", canvases.value()), ("offers", offers.value())]).encode()))?
+    std.sys.Fs.rename(new, t.file) catch { std.sys.IoError { kind, path: at } => fail design.canvas.io_failed(std.sys.IoError { kind, path: at }) }
+}
+
+fn Shares.find(t: Shares, id: str) -> Option<u64> {
+    for i in 0..t.canvases.len() {
+        if t.canvases[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// What I may do in this canvas.
+fn Shares.role(t: Shares, id: str) -> str {
+    match t.find(id) {
+        .Some(i) => t.canvases[i].role.clone()
+        .None => "edit"
+    }
+}
+
+fn Shares.place(t: Shares, id: str) -> Option<str> {
+    let .Some(i) = t.find(id) else { return .None }
+    if t.canvases[i].path.len() == 0 { return .None }
+    .Some(t.canvases[i].path.clone())
+}
+
+/// What this friend may do in my canvas, when it is shared with them.
+fn Shares.given(t: Shares, i: u64, friend: str) -> Option<str> {
+    for w in t.canvases[i].with {
+        if w.0 == friend { return .Some(w.1.clone()) }
+    }
+    .None
+}
+
+fn Shares.give(mut t: Shares, i: u64, friend: str, role: str) {
+    for j in 0..t.canvases[i].with.len() {
+        if t.canvases[i].with[j].0 == friend {
+            t.canvases[i].with[j] = (friend.clone(), role.clone())
+            return
+        }
+    }
+    t.canvases[i].with.push((friend.clone(), role.clone()))
+}
+
+fn Shares.take_from(mut t: Shares, i: u64, friend: str) -> bool {
+    let before = t.canvases[i].with.len()
+    let kept: Vec<(str, str)> = []
+    for w in t.canvases[i].with { if w.0 != friend { kept.push((w.0.clone(), w.1.clone())) } }
+    let gone = kept.len() < before
+    t.canvases[i].with = kept
+    gone
+}
+
+/// The friends I share this canvas with who are there now.
+fn Shares.others(t: Shares, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.find(id) is .Some(i) {
+        for w in t.canvases[i].with {
+            if t.online.contains(w.0) { out.push(w.0.clone()) }
+        }
+    }
+    out
+}
+
+fn Shares.had(t: Shares, id: str, friend: str) -> Option<u64> {
+    for i in 0..t.theirs.len() {
+        if t.theirs[i].id == id && t.theirs[i].friend == friend { return .Some(i) }
+    }
+    .None
+}
+
+fn Shares.is_at(mut t: Shares, id: str, friend: str, version: design.canvas.Version) {
+    match t.had(id, friend) {
+        .Some(i) => t.theirs[i].version = version.clone()
+        .None => t.theirs.push(Theirs { id: id.clone(), friend: friend.clone(), version: version.clone() })
+    }
+}
+
+fn Shares.forget(mut t: Shares, friend: str) {
+    let kept: Vec<Theirs> = []
+    for x in t.theirs { if x.friend != friend { kept.push(x.clone()) } }
+    t.theirs = kept
+}
+
+fn Shares.drop_offers(mut t: Shares, id: Option<str>, from: str) {
+    let kept: Vec<Offer> = []
+    for o in t.offers {
+        let mine = o.from == from && (id.is_none() || (id ?? "") == o.id)
+        if !mine { kept.push(o.clone()) }
+    }
+    t.offers = kept
+}
+
+fn Shares.offer(mut t: Shares, offer: Offer) {
+    for i in 0..t.offers.len() {
+        if t.offers[i].id == offer.id {
+            t.offers[i] = offer.clone()
+            return
+        }
+    }
+    t.offers.push(offer.clone())
+}
+
+fn Shares.page(t: Shares) -> std.json.Value {
+    let canvases: Vec<std.json.Value> = []
+    for c in t.canvases {
+        canvases.push(object([("id", text(c.id)), ("name", text(c.name)), ("path", text(c.path)), ("role", text(c.role)), ("with", roles(c.with))]))
+    }
+    let offers: Vec<std.json.Value> = []
+    for o in t.offers {
+        offers.push(object([("id", text(o.id)), ("name", text(o.name)), ("role", text(o.role)), ("from", text(o.from))]))
+    }
+    object([("canvases", list(canvases)), ("offers", list(offers))])
+}
+
+// ---- the letters ----
+
+priv fn letter(head: Vec<(str, std.json.Value)>, body: [u8]) -> Vec<u8> {
+    let all: Vec<(str, std.json.Value)> = head.clone()
+    all.push(("v", count(TALK)))
+    let heading = object(all).encode()
+    let out: Vec<u8> = []
+    out.push_u32_le(heading.len().to_u32())
+    out.append_copy(std.bytes.of_str(heading))
+    out.append_copy(body.to_vec())
+    out
+}
+
+priv fn opened_letter(bytes: [u8]) -> Option<(std.json.Value, Vec<u8>)> {
+    if bytes.len() < 4 { return .None }
+    let size = bytes[0].to_u64() + bytes[1].to_u64() * 256 + bytes[2].to_u64() * 65536 + bytes[3].to_u64() * 16777216
+    if size > bytes.len() - 4 { return .None }
+    let head = parsed_bytes(bytes[4..4 + size])
+    if head == .Null { return .None }
+    .Some((head, bytes[4 + size..].to_vec()))
+}
+
+priv fn version_of(v: std.json.Value) -> design.canvas.Version {
+    let hex = v.as_str() ?? ""
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        if hex_value(hex.byte(i)) is .Some(high) && hex_value(hex.byte(i + 1)) is .Some(low) { bytes.push(high * 16 + low) }
+        i += 2
+    }
+    design.canvas.Version.decode(bytes)
+}
+
+priv fn written_version(v: design.canvas.Version) -> str {
+    let out: str = std.enc.hex_str(v.encode())
+    out
+}
+
+// ---- what the program does with it ----
+
+fn App.shares_file(app: App) -> str { std.path.join(app.keep, "together.json") }
+
+/// Goes on the line. By itself only when somebody worked together here before; otherwise when the person asks for it.
+fn App.connect(mut app: App, now: bool) needs { Sys, design.host.Host } {
+    if app.testing || app.hub.is_some() || !(now || there(app.shares_file())) { return }
+    let hub = Hub.new()
+    // Octropy does not start with the computer. Whoever worked together here before is there again as soon as Design is.
+    hub.wake(false)
+    app.hub = .Some(move hub)
+}
+
+/// Sends something to a friend; `blip` = it may get lost.
+fn App.post(mut app: App, friend: str, move bytes: Vec<u8>, blip: bool) needs { Sys, design.host.Host } {
+    if app.testing {
+        app.mail.push(Letter { to: friend.clone(), bytes: bytes, blip: blip })
+        return
+    }
+    let taken = std.mem.take(mut app.hub)
+    let .Some(hub) = taken else { return }
+    if blip { hub.blip(friend, bytes) } else { hub.send(friend, bytes) }
+    app.hub = .Some(move hub)
+}
+
+fn App.keep_shares(mut app: App) needs { Sys, design.host.Host } {
+    let saved = try app.shares.save()
+    if saved is .Err(e) { app.notice("Who shares what could not be saved: ${e.why}") }
+    app.tell(object([("shares", app.shares.page())]))
+}
+
+/// A canvas that is open, or opened for a moment: its number, and whether it was opened for this.
+fn App.lend(mut app: App, path: str) -> (u64, bool) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    if app.find(path) is .Some(c) { return (c, false) }
+    if !there(path) { fail design.canvas.failed("its file is gone") }
+    (app.open(path)?, true)
+}
+
+fn App.give_back(mut app: App, c: u64, opened: bool) needs { Sys } {
+    if !opened { return }
+    if app.place(c) is .Some(i) {
+        app.canvases[i].canvas.sync() catch { design.canvas.Failed { .. } => () }
+    }
+    app.shut(c)
+}
+
+/// After every change: sends each friend who is there what they do not have yet.
+fn App.flow(mut app: App, i: u64) needs { Sys, design.host.Host } {
+    let .Some(id) = app.canvases[i].canvas.id() else { return }
+    let now = app.canvases[i].canvas.version()
+    for f in app.shares.others(id) {
+        let .Some(h) = app.shares.had(id, f) else { continue }
+        if app.shares.theirs[h].version.includes(now) { continue }
+        let bytes = app.canvases[i].canvas.since(app.shares.theirs[h].version)
+        app.shares.theirs[h].version.merge(now)
+        app.post(f, letter([("is", text("changes")), ("id", text(id))], bytes), false)
+    }
+}
+
+/// "Hello, we share these", to one friend. Opens what is closed for a moment, to see how far it is.
+fn App.hello(mut app: App, friend: str, only: Option<str>) needs { Sys, design.host.Host } {
+    let mine: Vec<(str, str, str, str)> = []
+    for i in 0..app.shares.canvases.len() {
+        if only.is_some() && (only ?? "") != app.shares.canvases[i].id { continue }
+        let .Some(role) = app.shares.given(i, friend) else { continue }
+        mine.push((app.shares.canvases[i].id.clone(), app.shares.canvases[i].path.clone(), app.shares.canvases[i].name.clone(), role))
+    }
+    let canvases: Vec<std.json.Value> = []
+    for m in mine {
+        // Accepted, but nothing came yet: I have nothing.
+        let version = design.canvas.Version.new()
+        if m.1.len() > 0 {
+            let lent = try app.lend(m.1)
+            let .Ok((c, opened)) = lent else { continue }
+            if app.place(c) is .Some(i) { version = app.canvases[i].canvas.version() }
+            app.give_back(c, opened)
+        }
+        canvases.push(object([("id", text(m.0)), ("name", text(m.2)), ("role", text(m.3)), ("vv", text(written_version(version)))]))
+    }
+    if !canvases.is_empty() {
+        app.post(friend, letter([("is", text("hello")), ("canvases", list(canvases))], []), false)
+    }
+}
+
+/// Something from the network.
+fn App.heard(mut app: App, move event: NetEvent) needs { Sys, design.host.Host } {
+    match move event {
+        .Changed { state } => {
+            let now: Vec<str> = []
+            for f in state.friends { if f.online { now.push(f.id.clone()) } }
+            let new: Vec<str> = []
+            for f in now { if !app.shares.online.contains(f) { new.push(f.clone()) } }
+            for f in app.shares.online.clone() { if !now.contains(f) { app.shares.forget(f) } }
+            app.shares.online = now
+            app.tell(object([("people", state.page())]))
+            for f in new { app.hello(f, .None) }
+        }
+        .Gone { friend } => {
+            let kept: Vec<str> = []
+            for f in app.shares.online { if f != friend { kept.push(f.clone()) } }
+            app.shares.online = kept
+            app.shares.forget(friend)
+            app.tell(object([("left", text(friend))]))
+        }
+        .Blip { from, bytes } => app.heard_blip(from, bytes)
+        .Came { from, bytes } => {
+            let done = try app.came(from, bytes)
+            if done is .Err(e) { app.line("from $from: ${e.why}") }
+        }
+    }
+}
+
+fn App.heard_blip(mut app: App, from: str, bytes: Vec<u8>) needs { Sys, design.host.Host } {
+    let said = parsed_bytes(bytes)
+    let id = word(said, "i")
+    let .Some(i) = app.shares.find(id) else { return }
+    if app.shares.given(i, from).is_none() { return }
+    let path = app.shares.canvases[i].path.clone()
+    let passed = design.canvas.Object.new()
+    for m in members(said) { passed.set(m.0, m.1.clone()) }
+    // Two who are both my friends need not know each other: I pass it on, once.
+    let first = at(said, "via") == .Null
+    if first {
+        passed.set("via", text(from))
+        let on = passed.value().encode()
+        for f in app.shares.others(id) {
+            if f != from { app.post(f, std.bytes.of_str(on), true) }
+        }
+    }
+    if app.find(path) is .Some(c) {
+        app.tell(object([("c", count(c)), ("here", passed.value())]))
+    }
+}
+
+/// Design up to 0.2.0: its letters say no version. Both people are told, once, and nothing it sent is read.
+fn App.older(mut app: App, from: str) needs { Sys, design.host.Host } {
+    if app.shares.old.contains(from) { return }
+    app.shares.old.push(from.clone())
+    let offer = object([("id", text("older-octropy-design-00000000000")), ("name", text(UPDATE)), ("role", text("look")), ("vv", text(""))])
+    let heading = object([("is", text("hello")), ("canvases", list([offer])), ("v", count(TALK))]).encode()
+    let out: Vec<u8> = []
+    out.push_u32_le(heading.len().to_u32())
+    out.append_copy(std.bytes.of_str(heading))
+    app.post(from, out, false)
+    app.notice("A friend has an older Octropy Design. To design together again, both need this version.")
+}
+
+fn App.came(mut app: App, from: str, bytes: Vec<u8>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let .Some((head, body)) = opened_letter(bytes) else { fail design.canvas.failed("nonsense") }
+    if whole(head, "v") != .Some(TALK) {
+        // What 0.2.0 says has no number. Anything else is junk, and gets no answer.
+        if whole(head, "v").is_none() && maybe_word(head, "is").is_some() { app.older(from) }
+        return
+    }
+    match word(head, "is") {
+        "hello" => {
+            let all = things(head, "canvases")
+            for n in 0..std.num.min(all.len(), 1000) { app.came_hello(from, all[n].clone())? }
+        }
+        "changes" => app.came_changes(from, word(head, "id"), body)?
+        "want" => app.came_want(from, word(head, "id"), things(head, "assets"))?
+        "asset" => app.came_asset(from, word(head, "id"), maybe_word(head, "kind") ?? "application/octet-stream", body)?
+        "ask" => app.came_ask(from, word(head, "id"), things(head, "things"))?
+        "stop" => {
+            let id = word(head, "id")
+            app.shares.drop_offers(.Some(id.clone()), from)
+            if app.shares.find(id) is .Some(i) {
+                if app.shares.take_from(i, from) && app.shares.canvases[i].with.is_empty() {
+                    // Alone again, it is simply mine.
+                    app.shares.canvases[i].role = "edit"
+                }
+            }
+            app.keep_shares()
+        }
+        _ => ()
+    }
+}
+
+/// Only about canvases that I share with this friend: where it is, its name, and what they may do in it.
+fn App.mine(app: App, id: str, from: str) -> Option<(str, str, str)> {
+    let .Some(i) = app.shares.find(id) else { return .None }
+    let .Some(may) = app.shares.given(i, from) else { return .None }
+    .Some((app.shares.canvases[i].path.clone(), app.shares.canvases[i].name.clone(), may))
+}
+
+fn App.came_hello(mut app: App, from: str, c: std.json.Value) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let id = word(c, "id")
+    if id.len() != 32 { return }
+    let name = word(c, "name")
+    let their_role = role_of(at(c, "role"))
+    if app.mine(id, from).is_none() {
+        let short: str = if name.len() > 120 { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..120].to_vec()) } else { name }
+        app.shares.offer(Offer { id: id, name: short, role: their_role, from: from.clone() })
+        app.keep_shares()
+        return
+    }
+    let .Some(i) = app.shares.find(id) else { return }
+    let path = app.shares.canvases[i].path.clone()
+    // Whoever shared it with me says what I may do.
+    let changed = app.shares.canvases[i].role != their_role
+    if changed && path.len() > 0 || path.len() == 0 {
+        app.shares.canvases[i].role = their_role
+        app.keep_shares()
+    }
+    app.shares.is_at(id, from, version_of(at(c, "vv")))
+    if path.len() == 0 { return }
+    let (number, opened) = app.lend(path)?
+    let n = app.at(number)?
+    app.flow(n)
+    app.fetch_missing(id, from, n)
+    app.give_back(number, opened)
+}
+
+fn App.came_changes(mut app: App, from: str, id: str, body: Vec<u8>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let .Some((path, name, may)) = app.mine(id, from) else { return }
+    if path.len() == 0 {
+        // The first time: here it becomes a file.
+        make_folder(app.home)?
+        let new = free(app.home, "$name.design")
+        let canvas = design.canvas.Canvas.make(new, body)?
+        let version = canvas.version()
+        canvas.close()
+        let .Some(i) = app.shares.find(id) else { fail design.canvas.failed("gone") }
+        app.shares.canvases[i].path = new.clone()
+        app.shares.is_at(id, from, version)
+        app.keep_shares()
+        let (number, opened) = app.lend(new)?
+        let n = app.at(number)?
+        app.fetch_missing(id, from, n)
+        app.give_back(number, opened)
+        return
+    }
+    if may != "edit" { return }
+    let (number, opened) = app.lend(path)?
+    let n = app.at(number)?
+    let taken = try app.canvases[n].canvas.take(body)
+    match move taken {
+        .Ok((changed, notes)) => {
+            // What came they have. What I had before they may not.
+            if app.shares.had(id, from) is .Some(h) {
+                if design.canvas.blob_end(body) is .Some(end) { app.shares.theirs[h].version.merge(end) }
+            }
+            if !opened {
+                app.tell(object([("c", count(number)), ("changed", changed)]))
+                for note in notes { app.tell(object([("c", count(number)), ("notice", text(note))])) }
+            }
+            app.flow(n)
+            app.fetch_missing(id, from, n)
+            app.give_back(number, opened)
+        }
+        .Err(e) => {
+            app.give_back(number, opened)
+            fail design.canvas.failed(e.why)
+        }
+    }
+}
+
+fn App.fetch_missing(mut app: App, id: str, from: str, i: u64) needs { Sys, design.host.Host } {
+    let missing = app.canvases[i].canvas.missing()
+    if !missing.is_empty() {
+        app.post(from, letter([("is", text("want")), ("id", text(id)), ("assets", texts(missing))], []), false)
+    }
+}
+
+fn App.came_want(mut app: App, from: str, id: str, assets: Vec<std.json.Value>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let .Some((path, _, _)) = app.mine(id, from) else { return }
+    let (number, opened) = app.lend(path)?
+    let n = app.at(number)?
+    for a in assets {
+        let .Some(name) = a.as_str() else { continue }
+        match app.canvases[n].canvas.asset(name) {
+            .Some((kind, bytes)) => app.post(from, letter([("is", text("asset")), ("id", text(id)), ("kind", text(kind))], bytes), false)
+            .None => app.shares.wanted.push((name.clone(), from.clone()))
+        }
+    }
+    app.give_back(number, opened)
+}
+
+fn App.came_asset(mut app: App, from: str, id: str, kind: str, body: Vec<u8>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let .Some((path, _, _)) = app.mine(id, from) else { return }
+    let (number, opened) = app.lend(path)?
+    let n = app.at(number)?
+    let kept = try app.canvases[n].canvas.keep(kind, body)
+    match kept {
+        .Ok(name) => {
+            let waiting: Vec<str> = []
+            let others: Vec<(str, str)> = []
+            for w in app.shares.wanted {
+                if w.0 == name { waiting.push(w.1.clone()) } else { others.push((w.0.clone(), w.1.clone())) }
+            }
+            app.shares.wanted = others
+            for f in waiting { app.post(f, letter([("is", text("asset")), ("id", text(id)), ("kind", text(kind))], body), false) }
+            if !opened {
+                let frames: Vec<str> = []
+                for f in app.canvases[n].canvas.using(name) { frames.push("$f") }
+                let changed = object([("reload", texts(frames)), ("frames", parsed("{}"))])
+                app.tell(object([("c", count(number)), ("changed", changed)]))
+            }
+            app.give_back(number, opened)
+        }
+        .Err(e) => {
+            app.give_back(number, opened)
+            fail design.canvas.failed(e.why)
+        }
+    }
+}
+
+/// Somebody who may only comment asks whoever may change it to write the comment down.
+fn App.came_ask(mut app: App, from: str, id: str, steps: Vec<std.json.Value>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let .Some((path, _, may)) = app.mine(id, from) else { return }
+    if steps.is_empty() || may == "look" { return }
+    let (number, opened) = app.lend(path)?
+    let n = app.at(number)?
+    let out: Result<std.json.Value, design.canvas.Failed> = if app.canvases[n].canvas.only_comments(steps) {
+        try app.canvases[n].canvas.edit(steps, from)
+    } else {
+        .Err(design.canvas.failed("that is more than a comment"))
+    }
+    match move out {
+        .Ok(done) => {
+            if !opened { app.tell(object([("c", count(number)), ("changed", at(done, "changed"))])) }
+            app.flow(n)
+            app.give_back(number, opened)
+        }
+        .Err(e) => {
+            app.give_back(number, opened)
+            fail design.canvas.failed(e.why)
+        }
+    }
+}
+
+/// What the page asks about people.
+fn App.people(mut app: App, what: str, ask: std.json.Value) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let friend = word(ask, "friend")
+    let id = word(ask, "id")
+    if what == "wake" || what == "add" || what == "answer" || what == "remove" || what == "rename-me" {
+        app.connect(true)
+        let taken = std.mem.take(mut app.hub)
+        let .Some(hub) = taken else { fail design.canvas.failed("no network") }
+        match what {
+            "wake" => hub.wake(yes(ask, "setUp"))
+            "add" => hub.add(word(ask, "code"))
+            "answer" => hub.answer(id, yes(ask, "yes"))
+            "rename-me" => hub.rename(word(ask, "name"))
+            _ => hub.remove(friend)
+        }
+        let state = hub.state.page()
+        app.hub = .Some(move hub)
+        if what == "wake" { app.keep_shares() }
+        if what == "remove" {
+            for i in 0..app.shares.canvases.len() { let _ = app.shares.take_from(i, friend) }
+            app.shares.drop_offers(.None, friend)
+            app.keep_shares()
+        }
+        return state
+    }
+    match what {
+        "shares" => {
+            let out = design.canvas.Object.new()
+            for m in members(app.shares.page()) { out.set(m.0, m.1.clone()) }
+            let people: std.json.Value = match app.hub {
+                .Some(h) => h.state.page()
+                .None => .Null
+            }
+            out.set("people", people)
+            return out.value()
+        }
+        // The canvas that is open, with this friend; or, without a role, no longer.
+        "share" => {
+            let c = whole(ask, "c") ?? fail design.canvas.failed("which canvas?")
+            let i = app.at(c)?
+            if app.canvases[i].canvas.id().is_none() { app.canvases[i].canvas.set_id(random())? }
+            // The place for comments is there from the start: who may only comment cannot make it.
+            let _ = app.canvases[i].canvas.home("comments")?
+            let canvas_id = app.canvases[i].canvas.id() ?? ""
+            let name = app.canvases[i].canvas.name()
+            let path = app.canvases[i].canvas.path.clone()
+            if app.shares.find(canvas_id).is_none() {
+                app.shares.canvases.push(Shared { id: canvas_id.clone(), path: "", name: "", role: "edit", with: [] })
+            }
+            let .Some(s) = app.shares.find(canvas_id) else { return .Null }
+            app.shares.canvases[s].name = name
+            app.shares.canvases[s].path = path
+            if at(ask, "role") == .Null {
+                let _ = app.shares.take_from(s, friend)
+                if app.shares.had(canvas_id, friend) is .Some(h) { let _ = app.shares.theirs.remove(h) catch { std.NotFound { .. } => return .Null } }
+                app.post(friend, letter([("is", text("stop")), ("id", text(canvas_id))], []), false)
+            } else {
+                app.shares.give(s, friend, role_of(at(ask, "role")))
+            }
+            app.keep_shares()
+            app.hello(friend, .Some(canvas_id))
+        }
+        "accept" => {
+            let found: Option<Offer> = .None
+            for o in app.shares.offers { if o.id == id { found = .Some(o.clone()) } }
+            let .Some(offer) = found else { return .Null }
+            app.shares.drop_offers(.Some(id.clone()), offer.from)
+            if app.shares.find(id).is_none() {
+                app.shares.canvases.push(Shared { id: id.clone(), path: "", name: offer.name.clone(), role: offer.role.clone(), with: [] })
+            }
+            let .Some(s) = app.shares.find(id) else { return .Null }
+            app.shares.give(s, offer.from, "edit")
+            app.keep_shares()
+            app.hello(offer.from, .Some(id))
+        }
+        "decline" => {
+            let from: Vec<str> = []
+            for o in app.shares.offers { if o.id == id { from.push(o.from.clone()) } }
+            for f in from {
+                app.shares.drop_offers(.Some(id.clone()), f)
+                app.post(f, letter([("is", text("stop")), ("id", text(id))], []), false)
+            }
+            app.keep_shares()
+        }
+        // Where I am and what I have in hand.
+        "here" => {
+            let c = whole(ask, "c") ?? fail design.canvas.failed("which canvas?")
+            let i = app.at(c)?
+            let .Some(canvas_id) = app.canvases[i].canvas.id() else { return count(0) }
+            let said = design.canvas.Object.new()
+            for m in members(at(ask, "here")) { said.set(m.0, m.1.clone()) }
+            said.set("i", text(canvas_id))
+            let bytes = said.value().encode()
+            let others = app.shares.others(canvas_id)
+            for f in others { app.post(f, std.bytes.of_str(bytes), true) }
+            return count(others.len())
+        }
+        _ => fail design.canvas.failed("$what?")
+    }
+    .Null
+}
+
+/// Before a change by me: whether I may. Somebody who may only comment sends the comment to who may more.
+fn App.may(mut app: App, c: u64, steps: Vec<std.json.Value>) -> bool needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let .Some(id) = app.canvases[i].canvas.id() else { return true }
+    match app.shares.role(id) {
+        "edit" => true
+        "comment" => {
+            let friends = app.shares.others(id)
+            if !app.canvases[i].canvas.only_comments(steps) { fail design.canvas.failed("You may only comment here.") }
+            if friends.is_empty() { fail design.canvas.failed("Nobody who can write it down is there now.") }
+            app.post(friends[0], letter([("is", text("ask")), ("id", text(id)), ("things", list(steps.clone()))], []), false)
+            false
+        }
+        _ => fail design.canvas.failed("You may only look here.")
+    }
+}
+
+/// A file that was moved, renamed or copied keeps its place in the list, or gets one of its own.
+fn App.moved(mut app: App, canvas: design.canvas.Canvas) needs { Sys, design.host.Host } {
+    let .Some(id) = canvas.id() else { return }
+    let .Some(s) = app.shares.find(id) else { return }
+    if app.shares.canvases[s].path != canvas.path && !there(app.shares.canvases[s].path) {
+        app.shares.canvases[s].path = canvas.path.clone()
+        app.shares.canvases[s].name = canvas.name()
+        app.keep_shares()
+    }
+}
+
+/// The same for the open canvas at this place in the list.
+fn App.moved_at(mut app: App, i: u64) needs { Sys, design.host.Host } {
+    let .Some(id) = app.canvases[i].canvas.id() else { return }
+    let .Some(s) = app.shares.find(id) else { return }
+    if app.shares.canvases[s].path != app.canvases[i].canvas.path && !there(app.shares.canvases[s].path) {
+        app.shares.canvases[s].path = app.canvases[i].canvas.path.clone()
+        app.shares.canvases[s].name = app.canvases[i].canvas.name()
+        app.keep_shares()
+    }
+}

@@ -1,0 +1,212 @@
+namespace design.canvas
+
+/// A canvas with one frame, and a second file of it that somebody else has.
+priv fn two(folder: str) -> (Canvas, Canvas, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let a = Canvas.open("$folder/a.design")?
+    a.call_me("Anna")
+    let page = a.top("page")
+    let r = a.edit(things(r#"[["frame","%a",{"name":"Home"},"<body><h1>The sea is high</h1><section><p>Boats</p></section><p class=\"x\">text</p></body>"]]"#, "$page", "", "", ""), "me")?
+    let f = made(r, 0)
+    let b = Canvas.make("$folder/b.design", a.since(Version.new()))?
+    b.call_me("Ben")
+    assert b.html(id(f), false) == a.html(id(f), false)
+    let ids: Vec<str> = [f.clone()]
+    let shown = a.html(id(f), true).split("data-o=\"")
+    for i in 1..shown.len() {
+        let end = shown[i].find("\"") catch { NotFound {} => 0 }
+        ids.push(shown[i][..end].clone())
+    }
+    (a, b, ids)
+}
+
+/// Sends each what the other lacks; gives the notes of both.
+priv fn exchange(mut a: Canvas, mut b: Canvas, a_first: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let for_b = a.since(b.version())
+    let for_a = b.since(a.version())
+    let notes: Vec<str> = []
+    if a_first {
+        gather(mut notes, a.take(for_a)?.1)
+        gather(mut notes, b.take(for_b)?.1)
+    } else {
+        gather(mut notes, b.take(for_b)?.1)
+        gather(mut notes, a.take(for_a)?.1)
+    }
+    notes
+}
+
+priv fn gather(mut v: Vec<str>, more: Vec<str>) {
+    for s in more { v.push(s.clone()) }
+}
+
+priv fn apart(folder: str, a_first: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let (a, b, ids) = two(folder)?
+    let f = ids[0].clone()
+    // ids: frame, html, head, body, h1, section, p (boats), p.x
+    let body = ids[3].clone()
+    let h1 = ids[4].clone()
+    let section = ids[5].clone()
+    let boats = ids[6].clone()
+    let last = ids[7].clone()
+    let title = "${a.children(id(h1))[0]}"
+    // One retypes the title, the other makes it blue and types in the same title.
+    let _ = a.edit(things(r##"[["words","%a",4,3,"ocean"],["set","%b",{"$color":"green"}],["bin","%c"]]"##, title, last, section, ""), "me")?
+    let _ = b.edit(things(r##"[["words","%a",15,0," today"],["set","%b",{"$color":"blue"}],["set","%c",{"$color":"navy"}],["set","%d",{"$margin":"0"}]]"##, title, last, h1, boats), "me")?
+    let notes = exchange(mut a, mut b, a_first)?
+    // What one brought back goes to the other as well.
+    let _ = exchange(mut a, mut b, a_first)?
+    assert a.html(id(f), false) == b.html(id(f), false)
+    assert a.version().same(b.version())
+    let shown = a.html(id(f), false)
+    assert shown.contains("The ocean is high today</h1>")
+    assert shown.contains("<h1 style=\"color:navy\">")
+    // What one threw away while the other worked in it is back.
+    assert shown.contains("<p style=\"margin:0\">Boats</p>")
+    assert a.stands(id(section))?.0 == id(body)
+    let back = false
+    let twice = false
+    for n in notes {
+        if n.contains("thrown away by one") { back = true }
+        if n.contains("You both changed “color” of “p”") { twice = true }
+    }
+    assert back
+    assert twice
+    // Sent again, it changes nothing.
+    let before = a.written()
+    let _ = a.take(b.since(Version.new()))?
+    assert a.written() == before
+    // After opening the files again both still say the same.
+    let c = Canvas.open(a.path)?
+    let d = Canvas.open(b.path)?
+    assert c.html(id(f), false) == d.html(id(f), false)
+    assert c.html(id(f), false) == a.html(id(f), false)
+    // Undoing takes back one's own and leaves what the other did.
+    let _ = a.undo(false)?
+    let undone = a.html(id(f), false)
+    assert undone.contains("The sea is high today</h1>")
+    assert undone.contains("<h1 style=\"color:navy\">")
+    let _ = exchange(mut a, mut b, a_first)?
+    assert a.html(id(f), false) == b.html(id(f), false)
+    a.html(id(f), false)
+}
+
+test "two copies of a canvas edited apart come together the same in either order" {
+    provide { std.sys.Host } {
+        let shown: Vec<str> = []
+        for round in 0..2 {
+            let dir = std.test.TempDir.with_prefix("together")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let got = try apart(dir.path(), round == 0)
+            assert got is .Ok(_)
+            match got {
+                // Names differ from run to run, so only what is visible is compared.
+                .Ok(s) => shown.push(s.clone()),
+                .Err(e) => { let _ = dbg(e.why.clone()) },
+            }
+        }
+        assert shown.len() == 2
+        assert shown[0] == shown[1]
+    }
+}
+
+/// A canvas file cut off or damaged opens with everything that was saved before that place.
+priv fn damaged(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let path = "$folder/a.design"
+    let c = Canvas.open(path)?
+    let page = c.top("page")
+    let ends: Vec<u64> = []
+    let states: Vec<std.json.Value> = []
+    for i in 0..6 {
+        let _ = c.edit(things(r#"[["frame","%a",{"name":"Frame %b"},"<body><p>number %b</p></body>"]]"#, "$page", "$i", "", ""), "me")?
+        ends.push(c.written())
+        states.push(path_in(c.outline(), "pages"))
+    }
+    let whole = read_bytes(path)
+    let step = (whole.len() - ends[0]) / 37 + 1
+    let at = ends[0]
+    while at < whole.len() {
+        for hurt in [false, true] {
+            let bytes = whole.clone()
+            if hurt { bytes[at] ^= 0x40 } else { bytes.truncate(at) }
+            let other = "$folder/cut-$at-$hurt.design"
+            write_bytes(other, bytes)
+            let d = Canvas.open(other)?
+            let kept: u64 = 0
+            for e in ends {
+                if e <= at { kept += 1 }
+            }
+            assert path_in(d.outline(), "pages") == states[kept - 1]
+        }
+        at += step
+    }
+}
+
+test "a damaged canvas opens with everything before the damage" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("together")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try damaged(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+/// Sends `to` what `from` has and it lacks.
+priv fn send_to(mut from: Canvas, mut to: Canvas) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let blob = from.since(to.version())
+    let _ = to.take(blob)?
+}
+
+priv fn frames_of(c: Canvas) -> Vec<str> {
+    let page = c.all(.None, "page")[0]
+    [c.html(f, false) for f in c.all(.Some(page), "frame")]
+}
+
+priv fn three(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let anna = Canvas.open("$folder/anna.design")?
+    let page = anna.top("page")
+    let r = anna.edit(things(r#"[["frame","%a",{"name":"One"},"<body><p>one</p></body>"]]"#, "$page", "", "", ""), "me")?
+    let f = made(r, 0)
+    let ben = Canvas.make("$folder/ben.design", anna.since(Version.new()))?
+    let carl = Canvas.make("$folder/carl.design", ben.since(Version.new()))?
+    // Anna throws the frame away, Ben works in it and Carl makes another.
+    let _ = anna.edit(things(r#"[["bin","%a"]]"#, f, "", "", ""), "me")?
+    let _ = ben.edit(things(r#"[["add","%a#body",null,"<i>ben</i>"]]"#, f, "", "", ""), "me")?
+    let _ = carl.edit(things(r#"[["frame","%a",{"name":"Two"},"<body>two</body>"]]"#, "$page", "", "", ""), "me")?
+    // Carl has it closed meanwhile.
+    carl.close()
+    let carl = Canvas.open("$folder/carl.design")?
+    send_to(mut carl, mut ben)?
+    send_to(mut ben, mut carl)?
+    send_to(mut ben, mut anna)?
+    send_to(mut anna, mut ben)?
+    send_to(mut ben, mut carl)?
+    let first = frames_of(anna)
+    assert first.len() == 2
+    assert frames_of(ben) == first
+    assert frames_of(carl) == first
+    let has = false
+    for h in first {
+        if h.contains("<i>ben</i>") { has = true }
+    }
+    assert has
+    // Undo takes back only one's own.
+    let _ = carl.undo(false)?
+    let _ = anna.undo(false)?
+    let _ = anna.undo(true)?
+    send_to(mut carl, mut anna)?
+    send_to(mut anna, mut ben)?
+    send_to(mut anna, mut carl)?
+    send_to(mut ben, mut carl)?
+    assert frames_of(ben) == frames_of(anna)
+    assert frames_of(carl) == frames_of(anna)
+}
+
+test "three people throw away, work and add, and nothing is lost" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("three")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try three(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}

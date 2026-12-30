@@ -1,0 +1,1264 @@
+/// JBIG2 (ITU T.88) as scanners put it in a PDF: generic, refinement, halftone and text regions, symbol and
+/// pattern dictionaries, with arithmetic, Huffman or fax coding.
+namespace design.pdf
+
+/// One byte a dot, 1 for ink.
+struct Bitmap {
+    w: u64
+    h: u64
+    dots: Vec<u8>
+}
+
+fn Bitmap.new(w: u64, h: u64) -> Bitmap {
+    Bitmap { w, h, dots: Vec.filled(w * h, 0u8) }
+}
+
+fn Bitmap.at(b: Bitmap, x: i64, y: i64) -> u64 {
+    if x < 0 || y < 0 || x.to_u64() >= b.w || y.to_u64() >= b.h { return 0 }
+    b.dots[y.to_u64() * b.w + x.to_u64()].to_u64()
+}
+
+/// Lays `other` over this with its top left corner at (x, y).
+fn Bitmap.combine(mut b: Bitmap, other: Bitmap, x: i64, y: i64, how: u64) {
+    for j in 0..other.h {
+        let ty = y + j.to_i64()
+        if ty < 0 || ty.to_u64() >= b.h { continue }
+        let row = ty.to_u64() * b.w
+        for i in 0..other.w {
+            let tx = x + i.to_i64()
+            if tx < 0 || tx.to_u64() >= b.w { continue }
+            let at = row + tx.to_u64()
+            let new = other.dots[j * other.w + i]
+            let old = b.dots[at]
+            b.dots[at] = match how {
+                0 => old | new,
+                1 => old & new,
+                2 => old ^ new,
+                3 => (old ^ new) ^ 1,
+                _ => new,
+            }
+        }
+    }
+}
+
+/// The estimates of the arithmetic coder: probability, next state after the likely and the unlikely bit, and
+/// whether the likely bit changes then (T.88 table E.1).
+const QE: [u64; 47] = [0x5601, 0x3401, 0x1801, 0x0AC1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401, 0x1C01, 0x1601, 0x5601, 0x5401, 0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201, 0x1C01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0AC1, 0x09C1, 0x08A1, 0x0521, 0x0441, 0x02A1, 0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601]
+const NMPS: [u64; 47] = [1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46]
+const NLPS: [u64; 47] = [1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46]
+
+struct Mq {
+    data: Vec<u8>
+    at: u64
+    a: u64
+    c: u64
+    count: u64
+}
+
+fn Mq.byte(m: Mq, at: u64) -> u64 {
+    if at < m.data.len() { m.data[at].to_u64() } else { 0xFF }
+}
+
+fn Mq.new(data: [u8]) -> Mq {
+    let m = Mq { data: data.to_vec(), at: 0, a: 0x8000, c: 0, count: 0 }
+    m.c = (m.byte(0) ^ 0xFF) << 16
+    m.load()
+    m.c = (m.c << 7) & 0xFFFFFFFF
+    m.count -= 7
+    m
+}
+
+fn Mq.load(mut m: Mq) {
+    if m.byte(m.at) == 0xFF {
+        let next = m.byte(m.at + 1)
+        if next > 0x8F {
+            // A marker: the data has ended.
+            m.count = 8
+        } else {
+            m.at += 1
+            // Counted in 32 bits, where this may go round.
+            m.c = (m.c + 0x100000000 + 0xFE00 - (next << 9)) & 0xFFFFFFFF
+            m.count = 7
+        }
+    } else {
+        m.at += 1
+        m.c += 0xFF00 - (m.byte(m.at) << 8)
+        m.count = 8
+    }
+}
+
+/// The next bit, in the context `cx` of `states` (state times two, plus the likely bit).
+fn Mq.bit(mut m: Mq, mut states: Vec<u8>, cx: u64) -> u64 {
+    let state = states[cx].to_u64()
+    let i = state >> 1
+    let likely = state & 1
+    let qe = QE[i]
+    m.a -= qe
+    let bit = likely
+    if (m.c >> 16) < m.a {
+        if m.a >= 0x8000 { return likely }
+        if m.a < qe {
+            bit = 1 - likely
+            let flip: u64 = if i == 0 || i == 6 || i == 14 { 1 - likely } else { likely }
+            states[cx] = ((NLPS[i] << 1) | flip).to_u8()
+        } else {
+            states[cx] = ((NMPS[i] << 1) | likely).to_u8()
+        }
+    } else {
+        m.c -= m.a << 16
+        if m.a < qe {
+            states[cx] = ((NMPS[i] << 1) | likely).to_u8()
+        } else {
+            bit = 1 - likely
+            let flip: u64 = if i == 0 || i == 6 || i == 14 { 1 - likely } else { likely }
+            states[cx] = ((NLPS[i] << 1) | flip).to_u8()
+        }
+        m.a = qe
+    }
+    loop {
+        if m.count == 0 { m.load() }
+        m.a <<= 1
+        m.c = (m.c << 1) & 0xFFFFFFFF
+        m.count -= 1
+        if m.a >= 0x8000 { break }
+    }
+    bit
+}
+
+/// The integer procedure (Annex A); `.None` is the "out of band" value.
+fn Mq.int(mut m: Mq, mut states: Vec<u8>) -> Option<i64> {
+    let prev: u64 = 1
+    let sign = m.next(mut states, mut prev)
+    let bits: u64 = 2
+    let base: u64 = 0
+    if m.next(mut states, mut prev) == 1 {
+        bits = 4
+        base = 4
+        if m.next(mut states, mut prev) == 1 {
+            bits = 6
+            base = 20
+            if m.next(mut states, mut prev) == 1 {
+                bits = 8
+                base = 84
+                if m.next(mut states, mut prev) == 1 {
+                    bits = 12
+                    base = 340
+                    if m.next(mut states, mut prev) == 1 {
+                        bits = 32
+                        base = 4436
+                    }
+                }
+            }
+        }
+    }
+    let value: u64 = 0
+    for _ in 0..bits { value = (value << 1) | m.next(mut states, mut prev) }
+    value += base
+    if sign == 1 && value == 0 { return .None }
+    let out = least(value, 100_000_000).to_i64()
+    .Some(if sign == 1 { -out } else { out })
+}
+
+fn Mq.next(mut m: Mq, mut states: Vec<u8>, mut prev: u64) -> u64 {
+    let bit = m.bit(mut states, prev)
+    prev = if prev < 256 { (prev << 1) | bit } else { (((prev << 1) | bit) & 511) | 256 }
+    bit
+}
+
+/// Where the free dots of a template are (x, y pairs).
+struct Template {
+    kind: u64
+    free: [i64; 8]
+}
+
+/// The generic region procedure with the arithmetic coder (6.2). Dots that `skip` marks are not coded.
+fn generic(mut m: Mq, mut states: Vec<u8>, w: u64, h: u64, t: Template, typical: bool, skip: Bitmap) -> Bitmap {
+    let b = Bitmap.new(w, h)
+    let usual = skip.w == 0 && t.kind == 0 && t.free[0] == 3 && t.free[1] == -1 && t.free[2] == -3 && t.free[3] == -1 && t.free[4] == 2 && t.free[5] == -2 && t.free[6] == -2 && t.free[7] == -2
+    let same = false
+    for y in 0..h {
+        if typical {
+            let cx: u64 = match t.kind {
+                0 => 0x9B25,
+                1 => 0x0795,
+                2 => 0x00E5,
+                _ => 0x0195,
+            }
+            if m.bit(mut states, cx) == 1 { same = !same }
+            if same {
+                if y > 0 {
+                    for x in 0..w { b.dots[y * w + x] = b.dots[(y - 1) * w + x] }
+                }
+                continue
+            }
+        }
+        let row = y * w
+        let iy = y.to_i64()
+        if usual {
+            // The dots of the usual template lie side by side: slide along them.
+            let here: u64 = 0
+            let above: u64 = 0
+            let over: u64 = 0
+            for k in 0..3i64 { above = (above << 1) | b.at(k, iy - 1) }
+            for k in 0..2i64 { over = (over << 1) | b.at(k, iy - 2) }
+            for x in 0..w {
+                let ix = x.to_i64()
+                above = ((above << 1) | b.at(ix + 3, iy - 1)) & 127
+                over = ((over << 1) | b.at(ix + 2, iy - 2)) & 31
+                let dot = m.bit(mut states, here | (above << 4) | (over << 11))
+                b.dots[row + x] = dot.to_u8()
+                here = ((here << 1) | dot) & 15
+            }
+        } else {
+            for x in 0..w {
+                if skip.at(x.to_i64(), iy) == 1 { continue }
+                let cx = context(b, t, x.to_i64(), iy)
+                let dot = m.bit(mut states, cx)
+                b.dots[row + x] = dot.to_u8()
+            }
+        }
+    }
+    b
+}
+
+fn context(b: Bitmap, t: Template, x: i64, y: i64) -> u64 {
+    let free = b.at(x + t.free[0], y + t.free[1])
+    match t.kind {
+        0 => b.at(x - 1, y) | (b.at(x - 2, y) << 1) | (b.at(x - 3, y) << 2) | (b.at(x - 4, y) << 3) | (free << 4)
+            | (b.at(x + 2, y - 1) << 5) | (b.at(x + 1, y - 1) << 6) | (b.at(x, y - 1) << 7) | (b.at(x - 1, y - 1) << 8) | (b.at(x - 2, y - 1) << 9)
+            | (b.at(x + t.free[2], y + t.free[3]) << 10) | (b.at(x + t.free[4], y + t.free[5]) << 11)
+            | (b.at(x + 1, y - 2) << 12) | (b.at(x, y - 2) << 13) | (b.at(x - 1, y - 2) << 14) | (b.at(x + t.free[6], y + t.free[7]) << 15),
+        1 => b.at(x - 1, y) | (b.at(x - 2, y) << 1) | (b.at(x - 3, y) << 2) | (free << 3)
+            | (b.at(x + 2, y - 1) << 4) | (b.at(x + 1, y - 1) << 5) | (b.at(x, y - 1) << 6) | (b.at(x - 1, y - 1) << 7) | (b.at(x - 2, y - 1) << 8)
+            | (b.at(x + 2, y - 2) << 9) | (b.at(x + 1, y - 2) << 10) | (b.at(x, y - 2) << 11) | (b.at(x - 1, y - 2) << 12),
+        2 => b.at(x - 1, y) | (b.at(x - 2, y) << 1) | (free << 2)
+            | (b.at(x + 1, y - 1) << 3) | (b.at(x, y - 1) << 4) | (b.at(x - 1, y - 1) << 5) | (b.at(x - 2, y - 1) << 6)
+            | (b.at(x + 1, y - 2) << 7) | (b.at(x, y - 2) << 8) | (b.at(x - 1, y - 2) << 9),
+        _ => b.at(x - 1, y) | (b.at(x - 2, y) << 1) | (b.at(x - 3, y) << 2) | (b.at(x - 4, y) << 3) | (free << 4)
+            | (b.at(x + 1, y - 1) << 5) | (b.at(x, y - 1) << 6) | (b.at(x - 1, y - 1) << 7) | (b.at(x - 2, y - 1) << 8) | (b.at(x - 3, y - 1) << 9),
+    }
+}
+
+fn signed_byte(v: u64) -> i64 {
+    if v >= 128 { v.to_i64() - 256 } else { v.to_i64() }
+}
+
+/// The free dots written at `at`; four of them for the first template, else one.
+fn template_at(d: [u8], kind: u64, at: u64) -> Template {
+    let free = [0i64; 8]
+    let pairs: u64 = if kind == 0 { 4 } else { 1 }
+    for i in 0..pairs * 2 { free[i] = signed_byte(be(d, at + i, 1)) }
+    Template { kind, free }
+}
+
+/// The refinement procedure (6.3): a picture told by how it differs from `from`, which lies `dx`, `dy` from it.
+fn refine(mut m: Mq, mut states: Vec<u8>, w: u64, h: u64, short: bool, typical: bool, free: [i64; 4], from: Bitmap, dx: i64, dy: i64) -> Bitmap {
+    let b = Bitmap.new(w, h)
+    let same = false
+    for y in 0..h {
+        // The first context bit is the dot of `from` in the middle; that alone tells whether a line is typical.
+        if typical && m.bit(mut states, 1) == 1 { same = !same }
+        for x in 0..w {
+            let ix = x.to_i64()
+            let iy = y.to_i64()
+            let rx = ix - dx
+            let ry = iy - dy
+            if same {
+                // Where nine dots around agree, a typical line takes theirs over.
+                let sum: u64 = 0
+                for j in -1..2i64 {
+                    for i in -1..2i64 { sum += from.at(rx + i, ry + j) }
+                }
+                if sum == 0 || sum == 9 {
+                    b.dots[y * w + x] = (sum / 9).to_u8()
+                    continue
+                }
+            }
+            let near = from.at(rx, ry) | (from.at(rx - 1, ry) << 1) | (from.at(rx + 1, ry) << 2) | (from.at(rx, ry - 1) << 3) | (from.at(rx, ry + 1) << 4) | (from.at(rx + 1, ry + 1) << 5)
+                | (b.at(ix - 1, iy) << 6) | (b.at(ix, iy - 1) << 7) | (b.at(ix + 1, iy - 1) << 8)
+            let cx: u64 = if short {
+                near | (b.at(ix - 1, iy - 1) << 9)
+            } else {
+                near | (from.at(rx + 1, ry - 1) << 9) | (from.at(rx - 1, ry + 1) << 10) | (b.at(ix + free[0], iy + free[1]) << 11) | (from.at(rx + free[2], ry + free[3]) << 12)
+            }
+            b.dots[y * w + x] = m.bit(mut states, cx).to_u8()
+        }
+    }
+    b
+}
+
+/// Bits read from the front, as the Huffman coding has them.
+struct JbBits {
+    data: Vec<u8>
+    at: u64
+    broken: bool
+}
+
+fn JbBits.take(mut b: JbBits, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        let byte = b.at / 8
+        if byte >= b.data.len() {
+            b.broken = true
+            return 0
+        }
+        v = (v << 1) | ((b.data[byte].to_u64() >> (7 - b.at % 8)) & 1)
+        b.at += 1
+    }
+    v
+}
+
+fn JbBits.align(mut b: JbBits) {
+    b.at = (b.at + 7) / 8 * 8
+}
+
+/// A line of a Huffman table: after a prefix of `len` bits, `more` bits count from `low` (downwards when `down`).
+@derive(Copy)
+struct Line {
+    len: u64
+    more: u64
+    low: i64
+    down: bool
+    /// The "out of band" line.
+    out: bool
+}
+
+/// A table, its lines by the length of their prefix, which is all that gives the prefixes (B.3).
+struct Huff {
+    lines: Vec<Line>
+    counts: Vec<u64>
+}
+
+fn Huff.of(lines: Vec<Line>) -> Huff {
+    let t = Huff { lines: [], counts: Vec.filled(33, 0u64) }
+    for l in lines {
+        if l.len >= 1 && l.len <= 32 { t.counts[l.len] += 1 }
+    }
+    let next: Vec<u64> = Vec.filled(33, 0u64)
+    let total: u64 = 0
+    for n in 1..33 {
+        next[n] = total
+        total += t.counts[n]
+    }
+    for _ in 0..total { t.lines.push(Line { len: 0, more: 0, low: 0, down: false, out: false }) }
+    for l in lines {
+        if l.len >= 1 && l.len <= 32 {
+            t.lines[next[l.len]] = l
+            next[l.len] += 1
+        }
+    }
+    t
+}
+
+/// The next value; `.None` for "out of band", and when the data is at its end (`broken`).
+fn Huff.read(t: Huff, mut b: JbBits) -> Option<i64> {
+    let code: u64 = 0
+    let first: u64 = 0
+    let index: u64 = 0
+    for n in 1..33 {
+        code |= b.take(1)
+        if b.broken { return .None }
+        let count = t.counts[n]
+        if code >= first && code - first < count {
+            let l = t.lines[index + code - first]
+            if l.out { return .None }
+            let v = b.take(l.more).to_i64()
+            let out = if l.down { l.low - v } else { l.low + v }
+            return .Some(if out > 100_000_000 { 100_000_000 } else if out < -100_000_000 { -100_000_000 } else { out })
+        }
+        index += count
+        first = (first + count) << 1
+        code <<= 1
+    }
+    b.broken = true
+    .None
+}
+
+/// The standard tables B.1 to B.15: prefix length, bits of the count and lowest value of each line; `L` counts
+/// downwards, `O` is "out of band".
+const STANDARD_TABLES: [str; 15] = [
+    "1 4 0,2 8 16,3 16 272,3 32 65808",
+    "1 0 0,2 0 1,3 0 2,4 3 3,5 6 11,6 32 75,6 0 O",
+    "8 8 -256,1 0 0,2 0 1,3 0 2,4 3 3,5 6 11,8 32 -257L,7 32 75,6 0 O",
+    "1 0 1,2 0 2,3 0 3,4 3 4,5 6 12,5 32 76",
+    "7 8 -255,1 0 1,2 0 2,3 0 3,4 3 4,5 6 12,7 32 -256L,6 32 76",
+    "5 10 -2048,4 9 -1024,4 8 -512,4 7 -256,5 6 -128,5 5 -64,4 5 -32,2 7 0,3 7 128,3 8 256,4 9 512,4 10 1024,6 32 -2049L,6 32 2048",
+    "4 9 -1024,3 8 -512,4 7 -256,5 6 -128,5 5 -64,4 5 -32,4 5 0,5 5 32,5 6 64,4 7 128,3 8 256,3 9 512,3 10 1024,5 32 -1025L,5 32 2048",
+    "8 3 -15,9 1 -7,8 1 -5,9 0 -3,7 0 -2,4 0 -1,2 1 0,5 0 2,6 0 3,3 4 4,6 1 20,4 4 22,4 5 38,5 6 70,5 7 134,6 7 262,7 8 390,6 10 646,9 32 -16L,9 32 1670,2 0 O",
+    "8 4 -31,9 2 -15,8 2 -11,9 1 -7,7 1 -5,4 1 -3,3 1 -1,3 1 1,5 1 3,6 1 5,3 5 7,6 2 39,4 5 43,4 6 75,5 7 139,5 8 267,6 8 523,7 9 779,6 11 1291,9 32 -32L,9 32 3339,2 0 O",
+    "7 4 -21,8 0 -5,7 0 -4,5 0 -3,2 2 -2,5 0 2,6 0 3,7 0 4,8 0 5,2 6 6,5 5 70,6 5 102,6 6 134,6 7 198,6 8 326,6 9 582,6 10 1094,7 11 2118,8 32 -22L,8 32 4166,2 0 O",
+    "1 0 1,2 1 2,4 0 4,4 1 5,5 1 7,5 2 9,6 2 13,7 2 17,7 3 21,7 4 29,7 5 45,7 6 77,7 32 141",
+    "1 0 1,2 0 2,3 1 3,5 0 5,5 1 6,6 1 8,7 0 10,7 1 11,7 2 13,7 3 17,7 4 25,8 5 41,8 32 73",
+    "1 0 1,3 0 2,4 0 3,5 0 4,4 1 5,3 3 7,6 1 15,6 2 17,6 3 21,6 4 29,6 5 45,7 6 77,7 32 141",
+    "3 0 -2,3 0 -1,1 0 0,3 0 1,3 0 2",
+    "7 4 -24,6 2 -8,5 1 -4,4 0 -2,3 0 -1,1 0 0,3 0 1,4 0 2,5 1 3,6 2 5,7 4 9,7 32 -25L,7 32 25",
+]
+
+/// Table B.`which`.
+fn standard_table(which: u64) -> Huff {
+    let lines: Vec<Line> = []
+    let all: str = STANDARD_TABLES[which - 1].clone()
+    for part in all.split(",") {
+        let words = part.split(" ")
+        if words.len() != 3 { continue }
+        let text: str = words[2].clone()
+        let out = text == "O"
+        let down = text.ends_with("L")
+        let number: str = if down { text[..text.len() - 1].clone() } else { text.clone() }
+        let low: i64 = if out { 0 } else { signed_text(number) }
+        lines.push(Line { len: digits(words[0].clone()), more: digits(words[1].clone()), low, down, out })
+    }
+    Huff.of(lines)
+}
+
+fn digits(text: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_u64() }
+    }
+    v
+}
+
+fn signed_text(text: str) -> i64 {
+    let v = digits(text).to_i64()
+    if text.starts_with("-") { -v } else { v }
+}
+
+/// A 32-bit number with a sign.
+fn signed_word(v: u64) -> i64 {
+    if v >= 0x80000000 { v.to_i64() - 0x100000000 } else { v.to_i64() }
+}
+
+/// A table that the file brings (B.2).
+fn own_table(d: [u8]) -> Option<Huff> {
+    if d.len() < 9 { return .None }
+    let flags = be(d, 0, 1)
+    let prefix = ((flags >> 1) & 7) + 1
+    let range = ((flags >> 4) & 7) + 1
+    let low = signed_word(be(d, 1, 4))
+    let high = signed_word(be(d, 5, 4))
+    let bits = JbBits { data: d[9..].to_vec(), at: 0, broken: false }
+    let lines: Vec<Line> = []
+    let next = low
+    while next < high {
+        let len = bits.take(prefix)
+        let more = bits.take(range)
+        if bits.broken || more > 32 || lines.len() > 2000 { return .None }
+        lines.push(Line { len, more, low: next, down: false, out: false })
+        next += 1 << more.to_i64()
+    }
+    lines.push(Line { len: bits.take(prefix), more: 32, low: low - 1, down: true, out: false })
+    lines.push(Line { len: bits.take(prefix), more: 32, low: high, down: false, out: false })
+    if (flags & 1) != 0 { lines.push(Line { len: bits.take(prefix), more: 0, low: 0, down: false, out: true }) }
+    if bits.broken { return .None }
+    .Some(Huff.of(lines))
+}
+
+/// The table that a two-bit choice names: a standard one, or (3) the next that the file brought for this segment.
+fn choose(own: Vec<Huff>, mut used: u64, choice: u64, first: u64, second: u64, third: u64) -> Huff {
+    if choice == 3 || choice == 2 && third == 0 {
+        let at = used
+        used += 1
+        if at < own.len() { return own[at].clone() }
+    }
+    standard_table(if choice == 0 { first } else if choice == 1 { second } else if third != 0 { third } else { first })
+}
+
+/// The data of one segment as it is being read: with arithmetic coding or Huffman coding, and the statistics of both.
+struct JbCoder {
+    huff: bool
+    mq: Mq
+    bits: JbBits
+    heights: Vec<u8>
+    widths: Vec<u8>
+    exports: Vec<u8>
+    counts: Vec<u8>
+    strip_states: Vec<u8>
+    first_states: Vec<u8>
+    next_states: Vec<u8>
+    line_states: Vec<u8>
+    refined_states: Vec<u8>
+    wider_states: Vec<u8>
+    higher_states: Vec<u8>
+    across_states: Vec<u8>
+    down_states: Vec<u8>
+    ids: Vec<u8>
+    /// For generic and for refinement decoding.
+    gb: Vec<u8>
+    gr: Vec<u8>
+}
+
+fn JbCoder.new(huff: bool, data: [u8]) -> JbCoder {
+    let mq = if huff { Mq.new([]) } else { Mq.new(data) }
+    let bits = JbBits { data: if huff { data.to_vec() } else { [] }, at: 0, broken: false }
+    let none: Vec<u8> = Vec.filled(512, 0u8)
+    JbCoder { huff, mq, bits, heights: none.clone(), widths: none.clone(), exports: none.clone(), counts: none.clone(), strip_states: none.clone(), first_states: none.clone(), next_states: none.clone(), line_states: none.clone(), refined_states: none.clone(), wider_states: none.clone(), higher_states: none.clone(), across_states: none.clone(), down_states: none.clone(), ids: [], gb: Vec.filled(65536, 0u8), gr: Vec.filled(8192, 0u8) }
+}
+
+/// The data of a refinement that stands in Huffman-coded data: its size, then arithmetic coding.
+fn JbCoder.open_refinement(mut c: JbCoder, size: u64) -> u64 {
+    c.bits.align()
+    let from = least(c.bits.at / 8, c.bits.data.len())
+    let to = from + least(size, c.bits.data.len() - from)
+    c.mq = Mq.new(c.bits.data[from..to])
+    to
+}
+
+/// What a text region, or a symbol made of others, is made with.
+struct Letters {
+    w: u64
+    h: u64
+    instances: u64
+    log_strips: u64
+    corner: u64
+    transposed: bool
+    op: u64
+    ink: bool
+    offset: i64
+    refine: bool
+    short: bool
+    free: [i64; 4]
+    /// Bits of a symbol's number.
+    length: u64
+    first: Huff
+    next: Huff
+    strip: Huff
+    wider: Huff
+    higher: Huff
+    across: Huff
+    down: Huff
+    size: Huff
+    /// The codes of the symbol numbers; without them they are `length` bits as they are.
+    codes: Huff
+}
+
+/// The plain settings: what a symbol made of others uses, with the usual tables.
+fn Letters.plain() -> Letters {
+    Letters { w: 0, h: 0, instances: 0, log_strips: 0, corner: 1, transposed: false, op: 0, ink: false, offset: 0, refine: false, short: false, free: [-1i64, -1, -1, -1], length: 0, first: standard_table(6), next: standard_table(8), strip: standard_table(11), wider: standard_table(15), higher: standard_table(15), across: standard_table(15), down: standard_table(15), size: standard_table(1), codes: Huff.of([]) }
+}
+
+/// The text region procedure (6.4): symbols laid out in strips.
+fn Letters.read(t: Letters, mut c: JbCoder, symbols: Vec<Bitmap>, mut left: u64) -> Option<Bitmap> {
+    let part = Bitmap.new(t.w, t.h)
+    if t.ink {
+        for i in 0..part.dots.len() { part.dots[i] = 1 }
+    }
+    let strips: i64 = 1 << t.log_strips.to_i64()
+    if t.length > 20 { return .None }
+    if !c.huff && c.ids.len() < (2u64 << t.length) { c.ids = Vec.filled(2u64 << t.length, 0u8) }
+    let start = if c.huff { t.strip.read(mut c.bits) } else { c.mq.int(mut c.strip_states) }
+    let .Some(s0) = start else { return .None }
+    let strip = -s0 * strips
+    let first: i64 = 0
+    let placed: u64 = 0
+    let rows: u64 = 0
+    while placed < t.instances {
+        rows += 1
+        let down = if c.huff { t.strip.read(mut c.bits) } else { c.mq.int(mut c.strip_states) }
+        let .Some(dt) = down else { return .None }
+        strip += dt * strips
+        let step = if c.huff { t.first.read(mut c.bits) } else { c.mq.int(mut c.first_states) }
+        let .Some(dfs) = step else { return .None }
+        first += dfs
+        let s = first
+        if rows > t.instances + 1000 || s.abs() > 1000000000 || strip.abs() > 1000000000 { return .None }
+        loop {
+            let y = strip
+            if strips > 1 {
+                if c.huff {
+                    y += c.bits.take(t.log_strips).to_i64()
+                } else {
+                    let line = c.mq.int(mut c.line_states)
+                    y += line ?? 0
+                }
+            }
+            let id: u64 = 0
+            if !c.huff {
+                id = 1
+                for _ in 0..t.length { id = (id << 1) | c.mq.bit(mut c.ids, id) }
+                id -= 1 << t.length
+            } else if t.codes.lines.len() > 0 {
+                let got = t.codes.read(mut c.bits)
+                let .Some(v) = got else { return .None }
+                id = v.to_u64()
+            } else {
+                id = c.bits.take(t.length)
+            }
+            if c.bits.broken || id >= symbols.len() { return .None }
+            let sw = symbols[id].w.to_i64()
+            let sh = symbols[id].h.to_i64()
+            // A symbol may be placed as it is, or changed first.
+            let changed: Option<Bitmap> = .None
+            let ri: i64 = 0
+            if t.refine {
+                if c.huff {
+                    ri = c.bits.take(1).to_i64()
+                } else {
+                    let got = c.mq.int(mut c.refined_states)
+                    ri = got ?? 0
+                }
+            }
+            if ri != 0 {
+                let a = if c.huff { t.wider.read(mut c.bits) } else { c.mq.int(mut c.wider_states) }
+                let b = if c.huff { t.higher.read(mut c.bits) } else { c.mq.int(mut c.higher_states) }
+                let x = if c.huff { t.across.read(mut c.bits) } else { c.mq.int(mut c.across_states) }
+                let z = if c.huff { t.down.read(mut c.bits) } else { c.mq.int(mut c.down_states) }
+                let .Some(dw) = a else { return .None }
+                let .Some(dh) = b else { return .None }
+                let .Some(dx) = x else { return .None }
+                let .Some(dy) = z else { return .None }
+                let end: u64 = 0
+                if c.huff {
+                    let got = t.size.read(mut c.bits)
+                    let .Some(n) = got else { return .None }
+                    end = c.open_refinement(n.to_u64())
+                }
+                let nw = sw + dw
+                let nh = sh + dh
+                if nw < 0 || nh < 0 || nw > 30_000 || nh > 30_000 || nw.to_u64() * nh.to_u64() + 1 > left { return .None }
+                left -= nw.to_u64() * nh.to_u64() + 1
+                changed = .Some(refine(mut c.mq, mut c.gr, nw.to_u64(), nh.to_u64(), t.short, false, t.free, symbols[id], (dw >> 1) + dx, (dh >> 1) + dy))
+                if c.huff { c.bits.at = end * 8 }
+                sw = nw
+                sh = nh
+            }
+            let right = t.corner >= 2
+            let top = t.corner == 1 || t.corner == 3
+            if !t.transposed && right { s += sw - 1 }
+            if t.transposed && !top { s += sh - 1 }
+            let px: i64 = if t.transposed { y } else { s }
+            let py: i64 = if t.transposed { s } else { y }
+            if right { px -= sw - 1 }
+            if !top { py -= sh - 1 }
+            if sw.to_u64() * sh.to_u64() + 1 > left { return .None }
+            left -= sw.to_u64() * sh.to_u64() + 1
+            if changed is .Some(other) {
+                part.combine(other, px, py, t.op)
+            } else {
+                part.combine(symbols[id], px, py, t.op)
+            }
+            if !t.transposed && !right { s += sw - 1 }
+            if t.transposed && top { s += sh - 1 }
+            placed += 1
+            let more = if c.huff { t.next.read(mut c.bits) } else { c.mq.int(mut c.next_states) }
+            if c.bits.broken { return .None }
+            let .Some(ds) = more else { break }
+            s += ds + t.offset
+            if placed >= t.instances || s.abs() > 1000000000 { break }
+        }
+    }
+    .Some(part)
+}
+
+struct Jbig {
+    page: Bitmap
+    /// Symbols that each dictionary segment gives out, by its number.
+    symbols: Map<u64, Vec<Bitmap>>
+    patterns: Map<u64, Vec<Bitmap>>
+    tables: Map<u64, Huff>
+    /// The statistics a dictionary kept for the next ones.
+    kept: Map<u64, (Vec<u8>, Vec<u8>)>
+    /// Regions that are not drawn but worked on further.
+    regions: Map<u64, Bitmap>
+    /// Dots that may still be decoded.
+    left: u64
+}
+
+/// Where a region lies, and how it goes onto the page.
+struct Spot {
+    w: u64
+    h: u64
+    x: i64
+    y: i64
+    how: u64
+}
+
+fn spot_of(d: [u8]) -> Spot {
+    Spot { w: be(d, 0, 4), h: be(d, 4, 4), x: be(d, 8, 4).to_i64(), y: be(d, 12, 4).to_i64(), how: be(d, 16, 1) & 7 }
+}
+
+/// Reads the segments of one stream (the globals, then the page's).
+fn Jbig.segments(mut j: Jbig, d: [u8]) -> bool {
+    let at: u64 = 0
+    while at + 11 <= d.len() {
+        let number = be(d, at, 4)
+        let flags = be(d, at + 4, 1)
+        let kind = flags & 63
+        at += 5
+        let count = be(d, at, 1) >> 5
+        if count == 7 {
+            count = be(d, at, 4) & 0x1FFFFFFF
+            if count > 10_000 { return false }
+            at += 4 + (count + 8) / 8
+        } else {
+            at += 1
+        }
+        let size: u64 = if number <= 256 { 1 } else if number <= 65536 { 2 } else { 4 }
+        let referred: Vec<u64> = []
+        for i in 0..count { referred.push(be(d, at + i * size, size)) }
+        at += count * size
+        at += if (flags & 64) != 0 { 4 } else { 1 }
+        let length = be(d, at, 4)
+        at += 4
+        if at > d.len() { return false }
+        if length == 0xFFFFFFFF {
+            // Only a generic region may leave its length out; it ends with a mark and the number of lines.
+            if kind != 38 && kind != 39 || at + 18 > d.len() { return false }
+            let fax_coded = (be(d, at + 17, 1) & 1) == 1
+            let i = at + 18
+            while i + 2 <= d.len() {
+                if fax_coded && d[i] == 0 && d[i + 1] == 0 || !fax_coded && d[i] == 255 && d[i + 1] == 172 { break }
+                i += 1
+            }
+            length = least(i + 6, d.len()) - at
+        }
+        let end = at + least(length, d.len() - at)
+        if !j.segment(kind, number, referred, d[at..end]) { return false }
+        if kind == 49 || kind == 51 { break }
+        at = end
+    }
+    true
+}
+
+fn Jbig.segment(mut j: Jbig, kind: u64, number: u64, referred: Vec<u64>, d: [u8]) -> bool {
+    if kind == 0 { return j.dictionary(number, referred, d) }
+    if kind == 16 { return j.pattern_dictionary(number, d) }
+    if kind == 53 {
+        let got = own_table(d)
+        let .Some(t) = got else { return false }
+        j.tables.insert(number, t.clone())
+        return true
+    }
+    // The regions: text 4 6 7, halftone 20 22 23, generic 36 38 39, refinement 40 42 43. The first of each is kept.
+    let made: Option<Bitmap> = .None
+    if kind == 4 || kind == 6 || kind == 7 {
+        made = j.text(referred, d)
+    } else if kind == 20 || kind == 22 || kind == 23 {
+        made = j.halftone(referred, d)
+    } else if kind == 36 || kind == 38 || kind == 39 {
+        made = j.region(d)
+    } else if kind == 40 || kind == 42 || kind == 43 {
+        made = j.refinement(referred, d)
+    } else {
+        return true
+    }
+    let .Some(drawn) = made else { return false }
+    if kind == 4 || kind == 20 || kind == 36 || kind == 40 {
+        j.regions.insert(number, drawn.clone())
+    } else {
+        let at = spot_of(d)
+        j.page.combine(drawn, at.x, at.y, at.how)
+    }
+    true
+}
+
+fn Jbig.spend(mut j: Jbig, w: u64, h: u64) -> bool {
+    if w > 30_000 || h > 30_000 || w * h > j.left { return false }
+    j.left -= w * h
+    true
+}
+
+/// A generic region.
+fn Jbig.region(mut j: Jbig, d: [u8]) -> Option<Bitmap> {
+    if d.len() < 18 { return .None }
+    let at = spot_of(d)
+    let flags = be(d, 17, 1)
+    if !j.spend(at.w, at.h) { return .None }
+    if (flags & 1) == 1 {
+        let used: u64 = 0
+        return fax_bitmap(d[18..], at.w, at.h, mut used)
+    }
+    let kind = (flags >> 1) & 3
+    let extra: u64 = if kind == 0 { 8 } else { 2 }
+    if d.len() < 18 + extra { return .None }
+    let t = template_at(d, kind, 18)
+    let m = Mq.new(d[18 + extra..])
+    let states: Vec<u8> = Vec.filled(65536, 0u8)
+    .Some(generic(mut m, mut states, at.w, at.h, t, (flags & 8) != 0, Bitmap.new(0, 0)))
+}
+
+/// A fax-coded picture, one byte a dot.
+fn fax_bitmap(d: [u8], w: u64, h: u64, mut used: u64) -> Option<Bitmap> {
+    let options = Fax.plain(w, h)
+    options.k = -1
+    options.columns = w
+    options.black_one = true
+    let got = fax_part(d, options, h, mut used)
+    let .Some(bits) = got else { return .None }
+    let out = Bitmap.new(w, h)
+    for r in 0..h {
+        for c in 0..w { out.dots[r * w + c] = (bits[r * ((w + 7) / 8) + c / 8] >> (7 - c % 8).to_u8()) & 1 }
+    }
+    .Some(out)
+}
+
+/// A region told by how it differs from one kept before, or from what the page already has there.
+fn Jbig.refinement(mut j: Jbig, referred: Vec<u64>, d: [u8]) -> Option<Bitmap> {
+    if d.len() < 18 { return .None }
+    let at = spot_of(d)
+    let flags = be(d, 17, 1)
+    let short = (flags & 1) != 0
+    let skip: u64 = if short { 0 } else { 4 }
+    if d.len() < 18 + skip || !j.spend(at.w, at.h) { return .None }
+    let free = [-1i64, -1, -1, -1]
+    if !short {
+        for i in 0..4u64 { free[i] = signed_byte(be(d, 18 + i, 1)) }
+    }
+    let before: Option<Bitmap> = .None
+    for r in referred {
+        let found: Option<Bitmap> = j.regions.get_cloned(r)
+        if found is .Some(b) { before = .Some(b.clone()) }
+    }
+    if before is .None {
+        let window = Bitmap.new(at.w, at.h)
+        window.combine(j.page, -at.x, -at.y, 4)
+        before = .Some(window)
+    }
+    let .Some(from) = before else { return .None }
+    let m = Mq.new(d[18 + skip..])
+    let states: Vec<u8> = Vec.filled(8192, 0u8)
+    .Some(refine(mut m, mut states, at.w, at.h, short, (flags & 2) != 0, free, from, 0, 0))
+}
+
+/// A copy of the pictures that the segments `referred` to gave out; copies count against what may be decoded.
+fn Jbig.copies(mut j: Jbig, referred: Vec<u64>, patterns: bool) -> Vec<Bitmap> {
+    let out: Vec<Bitmap> = []
+    for r in referred {
+        let found: Option<Vec<Bitmap>> = if patterns { j.patterns.get_cloned(r) } else { j.symbols.get_cloned(r) }
+        if found is .Some(list) {
+            for s in list {
+                let cost = s.w * s.h + 16
+                if out.len() < 100_000 && cost <= j.left {
+                    j.left -= cost
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn Jbig.own_tables(j: Jbig, referred: Vec<u64>) -> Vec<Huff> {
+    let out: Vec<Huff> = []
+    for r in referred {
+        let found: Option<Huff> = j.tables.get_cloned(r)
+        if found is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// Bits that number `n` things.
+fn length_of(n: u64) -> u64 {
+    let length: u64 = 0
+    while (1 << length) < n { length += 1 }
+    length
+}
+
+/// A symbol dictionary (6.5).
+fn Jbig.dictionary(mut j: Jbig, number: u64, referred: Vec<u64>, d: [u8]) -> bool {
+    let flags = be(d, 0, 2)
+    let huff = (flags & 1) != 0
+    let combined = (flags & 2) != 0
+    let kind = (flags >> 10) & 3
+    let at: u64 = 2
+    let free = [0i64; 8]
+    if !huff {
+        let t = template_at(d, kind, 2)
+        free = t.free
+        at += if kind == 0 { 8 } else { 2 }
+    }
+    let short = (flags & 0x1000) != 0
+    let refine_free = [-1i64, -1, -1, -1]
+    if combined && !short {
+        for i in 0..4u64 { refine_free[i] = signed_byte(be(d, at + i, 1)) }
+        at += 4
+    }
+    if d.len() < at + 8 { return false }
+    let new = be(d, at + 4, 4)
+    at += 8
+    if new > 100_000 { return false }
+    let t = Template { kind, free }
+    let own = j.own_tables(referred)
+    let used: u64 = 0
+    let heights = standard_table(4)
+    let widths = standard_table(2)
+    let sizes = standard_table(1)
+    let counts = standard_table(1)
+    if huff {
+        heights = choose(own, mut used, (flags >> 2) & 3, 4, 5, 0)
+        widths = choose(own, mut used, (flags >> 4) & 3, 2, 3, 0)
+        sizes = choose(own, mut used, ((flags >> 6) & 1) * 3, 1, 1, 0)
+        counts = choose(own, mut used, ((flags >> 7) & 1) * 3, 1, 1, 0)
+    }
+    let all = j.copies(referred, false)
+    let inputs = all.len()
+    let c = JbCoder.new(huff, d[at..])
+    if (flags & 0x100) != 0 {
+        for r in referred {
+            let found: Option<(Vec<u8>, Vec<u8>)> = j.kept.get_cloned(r)
+            if found is .Some(k) {
+                c.gb = k.0.clone()
+                c.gr = k.1.clone()
+            }
+        }
+    }
+    // A symbol made of others.
+    let letters = Letters.plain()
+    if combined {
+        letters.refine = true
+        letters.short = short
+        letters.free = refine_free
+        letters.length = length_of(inputs + new)
+        if huff && letters.length < 1 { letters.length = 1 }
+        if letters.length > 20 { return false }
+        c.ids = Vec.filled(2u64 << letters.length, 0u8)
+    }
+    let high: i64 = 0
+    let decoded: u64 = 0
+    let classes: u64 = 0
+    while decoded < new {
+        classes += 1
+        let step = if huff { heights.read(mut c.bits) } else { c.mq.int(mut c.heights) }
+        let .Some(dh) = step else { return false }
+        high += dh
+        if high < 0 || high > 30_000 || classes > new * 2 + 100 { return false }
+        let wide: i64 = 0
+        let together: u64 = 0
+        let each: Vec<u64> = []
+        while decoded <= new {
+            let next = if huff { widths.read(mut c.bits) } else { c.mq.int(mut c.widths) }
+            if c.bits.broken { return false }
+            let .Some(dw) = next else { break }
+            wide += dw
+            if decoded >= new || wide < 0 || wide > 30_000 { return false }
+            if !j.spend(wide.to_u64() + 1, high.to_u64() + 1) { return false }
+            if combined {
+                let how = if huff { counts.read(mut c.bits) } else { c.mq.int(mut c.counts) }
+                let .Some(n) = how else { return false }
+                if n > 1 {
+                    letters.w = wide.to_u64()
+                    letters.h = high.to_u64()
+                    letters.instances = least(n.to_u64(), 100_000)
+                    let got = letters.read(mut c, all, mut j.left)
+                    let .Some(part) = got else { return false }
+                    all.push(part.clone())
+                } else {
+                    let id: u64 = 0
+                    if huff {
+                        id = c.bits.take(letters.length)
+                    } else {
+                        id = 1
+                        for _ in 0..letters.length { id = (id << 1) | c.mq.bit(mut c.ids, id) }
+                        id -= 1 << letters.length
+                    }
+                    let x = if huff { letters.across.read(mut c.bits) } else { c.mq.int(mut c.across_states) }
+                    let y = if huff { letters.down.read(mut c.bits) } else { c.mq.int(mut c.down_states) }
+                    let .Some(dx) = x else { return false }
+                    let .Some(dy) = y else { return false }
+                    let end: u64 = 0
+                    if huff {
+                        let got = letters.size.read(mut c.bits)
+                        let .Some(size) = got else { return false }
+                        end = c.open_refinement(size.to_u64())
+                    }
+                    if id >= all.len() { return false }
+                    let changed = refine(mut c.mq, mut c.gr, wide.to_u64(), high.to_u64(), short, false, refine_free, all[id], dx, dy)
+                    all.push(changed)
+                    if huff { c.bits.at = end * 8 }
+                }
+            } else if huff {
+                each.push(wide.to_u64())
+                together += wide.to_u64()
+                if together > 100_000 { return false }
+            } else {
+                all.push(generic(mut c.mq, mut c.gb, wide.to_u64(), high.to_u64(), t, false, Bitmap.new(0, 0)))
+            }
+            decoded += 1
+        }
+        if huff && !combined {
+            // The symbols of one height stand side by side in one picture.
+            let got = sizes.read(mut c.bits)
+            let .Some(size) = got else { return false }
+            c.bits.align()
+            let from = least(c.bits.at / 8, c.bits.data.len())
+            let h = high.to_u64()
+            if together > 30_000 || !j.spend(together, h) { return false }
+            let whole = Bitmap.new(together, h)
+            if size == 0 {
+                let row = (together + 7) / 8
+                if from + row * h > c.bits.data.len() { return false }
+                for y in 0..h {
+                    for x in 0..together { whole.dots[y * together + x] = (c.bits.data[from + y * row + x / 8] >> (7 - x % 8).to_u8()) & 1 }
+                }
+                c.bits.at = (from + row * h) * 8
+            } else {
+                let to = from + least(size.to_u64(), c.bits.data.len() - from)
+                if together > 0 && h > 0 {
+                    let used_bytes: u64 = 0
+                    let unpacked = fax_bitmap(c.bits.data[from..to], together, h, mut used_bytes)
+                    let .Some(b) = unpacked else { return false }
+                    whole = b.clone()
+                }
+                c.bits.at = to * 8
+            }
+            let x: u64 = 0
+            for w in each {
+                let one = Bitmap.new(w, h)
+                one.combine(whole, -x.to_i64(), 0, 4)
+                all.push(one)
+                x += w
+            }
+        }
+    }
+    let out: Vec<Bitmap> = []
+    let i: u64 = 0
+    let give = false
+    let runs: u64 = 0
+    let lengths = standard_table(1)
+    while i < all.len() {
+        runs += 1
+        let got = if huff { lengths.read(mut c.bits) } else { c.mq.int(mut c.exports) }
+        let .Some(run) = got else { return false }
+        if run < 0 || run.to_u64() > all.len() - i || runs > 2 * all.len() + 2 { return false }
+        if give {
+            for k in i..i + run.to_u64() { out.push(all[k].clone()) }
+        }
+        i += run.to_u64()
+        give = !give
+    }
+    j.symbols.insert(number, out)
+    if (flags & 0x200) != 0 && j.kept.len() < 16 { j.kept.insert(number, (c.gb.clone(), c.gr.clone())) }
+    true
+}
+
+/// The codes of the symbol numbers of a Huffman-coded text region, themselves coded (7.4.3.1.7).
+fn symbol_codes(mut bits: JbBits, n: u64) -> Option<Huff> {
+    let runs: Vec<Line> = []
+    for i in 0..35u64 { runs.push(Line { len: bits.take(4), more: 0, low: i.to_i64(), down: false, out: false }) }
+    let run = Huff.of(runs)
+    let lines: Vec<Line> = []
+    let before: u64 = 0
+    while lines.len() < n {
+        let got = run.read(mut bits)
+        let .Some(v) = got else { return .None }
+        let length = v.to_u64()
+        let times: u64 = 1
+        if length == 32 {
+            if lines.len() == 0 { return .None }
+            length = before
+            times = bits.take(2) + 3
+        } else if length == 33 {
+            length = 0
+            times = bits.take(3) + 3
+        } else if length == 34 {
+            length = 0
+            times = bits.take(7) + 11
+        }
+        for _ in 0..times {
+            if lines.len() < n { lines.push(Line { len: length, more: 0, low: lines.len().to_i64(), down: false, out: false }) }
+        }
+        before = length
+        if bits.broken { return .None }
+    }
+    bits.align()
+    .Some(Huff.of(lines))
+}
+
+/// A text region.
+fn Jbig.text(mut j: Jbig, referred: Vec<u64>, d: [u8]) -> Option<Bitmap> {
+    if d.len() < 23 { return .None }
+    let place = spot_of(d)
+    let flags = be(d, 17, 2)
+    if !j.spend(place.w, place.h) { return .None }
+    let huff = (flags & 1) != 0
+    let t = Letters.plain()
+    t.w = place.w
+    t.h = place.h
+    t.refine = (flags & 2) != 0
+    t.log_strips = (flags >> 2) & 3
+    t.corner = (flags >> 4) & 3
+    t.transposed = (flags & 64) != 0
+    t.op = (flags >> 7) & 3
+    t.ink = (flags & 512) != 0
+    t.offset = ((flags >> 10) & 31).to_i64()
+    if t.offset > 15 { t.offset -= 32 }
+    t.short = (flags & 0x8000) != 0
+    let at: u64 = 19
+    if huff {
+        let chosen = be(d, at, 2)
+        at += 2
+        let own = j.own_tables(referred)
+        let used: u64 = 0
+        t.first = choose(own, mut used, chosen & 3, 6, 7, 0)
+        t.next = choose(own, mut used, (chosen >> 2) & 3, 8, 9, 10)
+        t.strip = choose(own, mut used, (chosen >> 4) & 3, 11, 12, 13)
+        t.wider = choose(own, mut used, (chosen >> 6) & 3, 14, 15, 0)
+        t.higher = choose(own, mut used, (chosen >> 8) & 3, 14, 15, 0)
+        t.across = choose(own, mut used, (chosen >> 10) & 3, 14, 15, 0)
+        t.down = choose(own, mut used, (chosen >> 12) & 3, 14, 15, 0)
+        t.size = choose(own, mut used, ((chosen >> 14) & 1) * 3, 1, 1, 0)
+    }
+    if t.refine && !t.short {
+        for i in 0..4u64 { t.free[i] = signed_byte(be(d, at + i, 1)) }
+        at += 4
+    }
+    if d.len() < at + 4 { return .None }
+    t.instances = be(d, at, 4)
+    at += 4
+    if t.instances > 2_000_000 { return .None }
+    let symbols = j.copies(referred, false)
+    t.length = length_of(symbols.len())
+    if t.length > 20 { return .None }
+    let c = JbCoder.new(huff, d[at..])
+    if huff {
+        let codes = symbol_codes(mut c.bits, symbols.len())
+        let .Some(x) = codes else { return .None }
+        t.codes = x.clone()
+    }
+    t.read(mut c, symbols, mut j.left)
+}
+
+/// The pictures a halftone is made of (6.7).
+fn Jbig.pattern_dictionary(mut j: Jbig, number: u64, d: [u8]) -> bool {
+    if d.len() < 7 { return false }
+    let flags = be(d, 0, 1)
+    let w = be(d, 1, 1)
+    let h = be(d, 2, 1)
+    let most = be(d, 3, 4)
+    if w == 0 || h == 0 || most >= 100_000 { return false }
+    let wide = (most + 1) * w
+    if !j.spend(wide, h) { return false }
+    let whole = Bitmap.new(0, 0)
+    if (flags & 1) != 0 {
+        let used: u64 = 0
+        let got = fax_bitmap(d[7..], wide, h, mut used)
+        let .Some(b) = got else { return false }
+        whole = b.clone()
+    } else {
+        let kind = (flags >> 1) & 3
+        let free = [-w.to_i64(), 0, -3, -1, 2, -2, -2, -2]
+        let m = Mq.new(d[7..])
+        let states: Vec<u8> = Vec.filled(65536, 0u8)
+        whole = generic(mut m, mut states, wide, h, Template { kind, free }, false, Bitmap.new(0, 0))
+    }
+    let out: Vec<Bitmap> = []
+    for i in 0..most + 1 {
+        let one = Bitmap.new(w, h)
+        one.combine(whole, -(i * w).to_i64(), 0, 4)
+        out.push(one)
+    }
+    j.patterns.insert(number, out)
+    true
+}
+
+/// How the grid of a halftone lies, in 256ths of a dot.
+struct Grid {
+    x: i64
+    y: i64
+    rx: i64
+    ry: i64
+}
+
+/// Where the cell (row, column) of the grid lies.
+fn Grid.cell(g: Grid, m: u64, n: u64) -> (i64, i64) {
+    ((g.x + m.to_i64() * g.ry + n.to_i64() * g.rx) >> 8, (g.y + m.to_i64() * g.rx - n.to_i64() * g.ry) >> 8)
+}
+
+/// A halftone region (6.6): a grid of grey values, each shown as one of the patterns.
+fn Jbig.halftone(mut j: Jbig, referred: Vec<u64>, d: [u8]) -> Option<Bitmap> {
+    if d.len() < 38 { return .None }
+    let place = spot_of(d)
+    let flags = be(d, 17, 1)
+    let gw = be(d, 18, 4)
+    let gh = be(d, 22, 4)
+    let gx = signed_word(be(d, 26, 4))
+    let gy = signed_word(be(d, 30, 4))
+    let rx = be(d, 34, 2).to_i64()
+    let ry = be(d, 36, 2).to_i64()
+    let patterns = j.copies(referred, true)
+    if patterns.len() == 0 || !j.spend(place.w, place.h) || !j.spend(gw, gh) { return .None }
+    let out = Bitmap.new(place.w, place.h)
+    if (flags & 128) != 0 {
+        for i in 0..out.dots.len() { out.dots[i] = 1 }
+    }
+    let pw = patterns[0].w.to_i64()
+    let ph = patterns[0].h.to_i64()
+    let grid = Grid { x: gx, y: gy, rx, ry }
+    let skip = Bitmap.new(0, 0)
+    if (flags & 8) != 0 {
+        skip = Bitmap.new(gw, gh)
+        for m in 0..gh {
+            for n in 0..gw {
+                let at = grid.cell(m, n)
+                let x = at.0
+                let y = at.1
+                if x + pw <= 0 || x >= place.w.to_i64() || y + ph <= 0 || y >= place.h.to_i64() { skip.dots[m * gw + n] = 1 }
+            }
+        }
+    }
+    let planes = std.num.max<u64>(length_of(patterns.len()), 1)
+    let values: Vec<u64> = Vec.filled(gw * gh, 0u64)
+    let bits: Vec<u8> = Vec.filled(gw * gh, 0u8)
+    let kind = (flags >> 1) & 3
+    let free = [if kind <= 1 { 3i64 } else { 2 }, -1, -3, -1, 2, -2, -2, -2]
+    let fax_coded = (flags & 1) != 0
+    let m = Mq.new(d[38..])
+    let states: Vec<u8> = Vec.filled(65536, 0u8)
+    let from: u64 = 38
+    for k in 0..planes {
+        if k > 0 && !j.spend(gw, gh) { return .None }
+        let plane = Bitmap.new(0, 0)
+        if fax_coded {
+            let used: u64 = 0
+            let got = fax_bitmap(d[least(from, d.len())..], gw, gh, mut used)
+            let .Some(b) = got else { return .None }
+            plane = b.clone()
+            from += used
+        } else {
+            plane = generic(mut m, mut states, gw, gh, Template { kind, free }, false, skip)
+        }
+        // The planes come the highest first, each as it differs from the one before (Gray code).
+        for i in 0..gw * gh {
+            bits[i] ^= plane.dots[i]
+            values[i] |= bits[i].to_u64() << (planes - 1 - k)
+        }
+    }
+    let op = (flags >> 4) & 7
+    for row in 0..gh {
+        for n in 0..gw {
+            if !j.spend(pw.to_u64(), ph.to_u64()) { return .None }
+            let at = grid.cell(row, n)
+            out.combine(patterns[least(values[row * gw + n], patterns.len() - 1)], at.0, at.1, op)
+        }
+    }
+    .Some(out)
+}
+
+/// The page as one bit a dot, lines filled to whole bytes, 0 for ink (as `JBIG2Decode` gives it).
+fn jbig2(globals: [u8], data: [u8], w: u64, h: u64) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > 30_000 || h > 30_000 || w * h > MOST_PIXELS { return .None }
+    let j = Jbig { page: Bitmap.new(w, h), symbols: Map.new(), patterns: Map.new(), tables: Map.new(), kept: Map.new(), regions: Map.new(), left: 120_000_000 }
+    // A page may start out inked.
+    let at: u64 = 0
+    while at + 11 <= data.len() {
+        if (be(data, at + 4, 1) & 63) == 48 && (be(data, at + 5, 1) >> 5) == 0 {
+            let body = at + 6 + (if (be(data, at + 4, 1) & 64) != 0 { 4 } else { 1 }) + 4
+            if (be(data, body + 16, 1) & 4) != 0 {
+                for i in 0..j.page.dots.len() { j.page.dots[i] = 1 }
+            }
+        }
+        break
+    }
+    // What could be read is shown; only a page with nothing on it at all is none.
+    let fine = j.segments(globals) && j.segments(data)
+    if !fine && !j.page.dots.contains(1u8) { return .None }
+    let row = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(row * h, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            if j.page.dots[y * w + x] == 1 { out[y * row + x / 8] &= 255u8 - (128u8 >> (x % 8).to_u8()) }
+        }
+    }
+    .Some(out)
+}

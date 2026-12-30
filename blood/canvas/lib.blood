@@ -1,0 +1,424 @@
+/// One open canvas: its file and its tree together, what can be done to it, and what of the screen changes by that.
+///
+/// JSON goes in and out as `std.json.Value`. A part is an `Id`; `.None` as a parent is the top of the tree.
+/// Call `Canvas.close` before a canvas is dropped, or its file stays held.
+namespace design.canvas
+
+pub struct Canvas {
+    pub path: str
+    pub log: Log
+    pub doc: Doc
+    history: History
+    /// What of the tree is in the file already.
+    saved: Version
+    scripted: Map<Id, bool>
+    /// The pages are to be told again with the next change.
+    top_again: bool
+    /// The name of who sits here: it stands with every change.
+    me: str
+}
+
+// ---- files ----
+
+priv fn peer() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    let drawn = try std.sys.Random.bytes(8)
+    let n: u64 = if drawn is .Ok(b) && b.len() == 8 { std.bytes.load_u64_le(b, 0) } else { std.sys.Clock.wall().ns.to_u64() }
+    // 0 is the name of the tree itself.
+    if n == 0 { 1 } else { n }
+}
+
+fn now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+priv fn user() -> str needs { std.sys.Env } {
+    let found = std.sys.Env.var(if std.os.target() is .Windows { "USERNAME" } else { "USER" })
+    found ?? "Me"
+}
+
+/// Opens or makes the file.
+pub fn Canvas.open(path: str) -> Canvas needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let opened = Log.open(path)?
+    let c = Canvas { path: path.clone(), log: std.mem.replace(mut opened.log, Log.none()), doc: Doc.new(peer()), history: History.new(), saved: Version.new(), scripted: Map.new(), top_again: false, me: user() }
+    let changes: Vec<Change> = []
+    for i in 0..opened.parts.len() {
+        let read = try decode_changes(opened.parts[i])
+        let .Ok(list) = read else { fail Failed { why: "this canvas cannot be read; a newer version of Octropy Design may have written it" } }
+        changes.append_move(list.clone())
+    }
+    c.doc.load(move changes)
+    // Many small pieces open slowly. Now and then they become one, with everything that ever happened still in it.
+    if opened.parts.len() > 400 {
+        let whole = c.doc.export(Version.new())
+        c.log.renew(whole)?
+    }
+    if c.doc.state.count(.Top) == 0 {
+        let page = c.doc.part(.Top, "page", .None)
+        c.doc.set(page, "name", .Str("Page 1"))
+        let _ = c.doc.part(.Top, "bin", .None)
+        c.saved = Version.new()
+        c.save()?
+    }
+    c.saved = c.doc.have.copied()
+    c.doc.state.saw = Saw.new()
+    c
+}
+
+/// A file with what somebody else sent: the whole canvas so far.
+pub fn Canvas.make(path: str, bytes: [u8]) -> Canvas needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } fails { Failed } {
+    let ok = try decode_changes(bytes)
+    if ok is .Err(_) { fail Failed { why: "that is not a canvas" } }
+    let opened = Log.open(path)?
+    opened.log.add(CHANGES, bytes)?
+    Canvas.open(path)?
+}
+
+/// Lets go of the file.
+pub fn Canvas.close(mut c: Canvas) needs { std.sys.Fs } {
+    c.log.release()
+}
+
+/// This program works in it: fails when another one holds it already.
+pub fn Canvas.hold(mut c: Canvas) needs { std.sys.Fs } fails { Failed } {
+    c.log.hold()?
+}
+
+/// Adds what changed to the file. From here on it survives the app; `sync` makes that also the computer.
+pub fn Canvas.save(mut c: Canvas) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let _ = c.doc.commit(now(), c.me)
+    if !c.doc.have.same(c.saved) {
+        let changes = c.doc.export(c.saved)
+        c.log.add(CHANGES, changes)?
+        c.saved = c.doc.have.copied()
+    }
+}
+
+pub fn Canvas.sync(c: Canvas) needs { std.sys.Fs } fails { Failed } {
+    sync_file(c.path)?
+}
+
+/// Grows with every change: after an action, a larger number means there is something to sync and to send.
+pub fn Canvas.written(c: Canvas) -> u64 {
+    c.log.end
+}
+
+/// The file has moved: from now on it is written there.
+pub fn Canvas.moved_to(mut c: Canvas, path: str) {
+    c.path = path.clone()
+    c.log.path = path.clone()
+}
+
+// ---- about it ----
+
+/// The name that stands with what is done here.
+pub fn Canvas.call_me(mut c: Canvas, name: str) {
+    c.me = name.clone()
+}
+
+pub fn Canvas.my_name(c: Canvas) -> str {
+    c.me.clone()
+}
+
+pub fn Canvas.name(c: Canvas) -> str {
+    let slash: Option<u64> = try std.text.rfind(c.path, "/")
+    let back: Option<u64> = try std.text.rfind(c.path, "\\")
+    let from: u64 = 0
+    if slash is .Some(s) { from = s + 1 }
+    if back is .Some(b) && b + 1 > from && std.os.target() is .Windows { from = b + 1 }
+    let file = c.path[from..].clone()
+    let dot: Option<u64> = try std.text.rfind(file, ".")
+    if dot is .Some(d) && d > 0 { file[..d].clone() } else { file }
+}
+
+/// Something about the canvas itself.
+fn Canvas.told(c: Canvas, key: str) -> Option<str> {
+    for s in c.all(.None, "settings") {
+        let v = c.doc.state.get(s, key)
+        if v is .Some(x) { return .Some(x.clone()) }
+    }
+    .None
+}
+
+/// The name it has among the people who share it, whatever the file is called.
+pub fn Canvas.id(c: Canvas) -> Option<str> {
+    c.told("id")
+}
+
+pub fn Canvas.set_id(mut c: Canvas, id: str) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    c.setting("id", .Some(id.clone()))?
+}
+
+/// Whether the frames of this canvas may load things from the internet.
+pub fn Canvas.online(c: Canvas) -> bool {
+    c.told("online") is .Some(_)
+}
+
+pub fn Canvas.allow(mut c: Canvas, online: bool) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let value: Option<str> = if online { .Some("yes") } else { .None }
+    c.setting("online", value)?
+}
+
+/// Something about the canvas itself; `.None` takes it away. No step to undo.
+pub fn Canvas.setting(mut c: Canvas, key: str, value: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let home = c.home("settings")?
+    match value {
+        .Some(v) => c.doc.set(home, key, .Str(v.clone())),
+        .None => c.doc.remove(home, key),
+    }
+    c.save()?
+}
+
+// ---- the tree ----
+
+priv fn place_of(parent: Option<Id>) -> Place {
+    match parent {
+        .Some(id) => .In(id),
+        .None => .Top,
+    }
+}
+
+/// The parts of this kind right under a part, or at the top.
+pub fn Canvas.all(c: Canvas, parent: Option<Id>, kind: str) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for k in c.doc.state.kids_of(place_of(parent)) {
+        if c.doc.state.says(k, "k", kind) { out.push(k) }
+    }
+    out
+}
+
+/// Everything right under a part, in its order.
+pub fn Canvas.children(c: Canvas, id: Id) -> Vec<Id> {
+    c.doc.state.children(id)
+}
+
+/// Whether the part is there (also in the bin).
+pub fn Canvas.contains(c: Canvas, id: Id) -> bool {
+    let found = c.doc.state.find(id)
+    let .Some(i) = found else { return false }
+    !c.doc.state.within(i, GONE)
+}
+
+/// A value of a part as text: "k", "name", "@class", "$color" (the style's value), "t" …
+pub fn Canvas.get(c: Canvas, id: Id, key: str) -> Option<str> {
+    c.doc.state.get(id, key)
+}
+
+pub fn Canvas.number(c: Canvas, id: Id, key: str) -> Option<f64> {
+    c.doc.state.number(id, key)
+}
+
+/// A part at the top that there is one of; made when it is not there yet.
+pub fn Canvas.top(mut c: Canvas, kind: str) -> Id {
+    let there = c.all(.None, kind)
+    if there.len() > 0 { return there[0] }
+    c.doc.part(.Top, kind, .None)
+}
+
+/// The same, and it is no step to undo.
+pub fn Canvas.home(mut c: Canvas, kind: str) -> Id needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let id = c.top(kind)
+    c.save()?
+    id
+}
+
+/// The body of a frame's page.
+pub fn Canvas.body(c: Canvas, frame: Id) -> Option<Id> {
+    let html = c.all(.Some(frame), "html")
+    if html.len() == 0 { return .None }
+    let bodies = c.all(.Some(html[0]), "body")
+    if bodies.len() == 0 { .None } else { .Some(bodies[0]) }
+}
+
+/// The frame a part stands in (a frame stands in itself).
+pub fn Canvas.frame_of(c: Canvas, id: Id) -> Option<Id> {
+    c.doc.state.frame_of(id)
+}
+
+/// Its parent and its place there.
+pub fn Canvas.stands(c: Canvas, id: Id) -> (Id, u64) fails { Failed } {
+    let up: Option<Place> = c.doc.state.parent(id)
+    if up is .Some(p) && p is .In(parent) {
+        let kids = c.doc.state.children(parent)
+        for i in 0..kids.len() {
+            if kids[i] == id { return (parent, i) }
+        }
+    }
+    fail Failed { why: "it stands nowhere" }
+}
+
+/// The kind of element a part stands in.
+fn Canvas.inside(c: Canvas, id: Id) -> str {
+    let up: Option<Place> = c.doc.state.parent(id)
+    if up is .Some(p) && p is .In(parent) { c.doc.state.kind(parent) } else { "body" }
+}
+
+// ---- as HTML ----
+
+/// The HTML of everything in a part. `ids`: for the screen, where every element says which part it is.
+pub fn Canvas.html(c: Canvas, id: Id, ids: bool) -> str {
+    c.doc.state.html(id, ids)
+}
+
+/// The HTML of a part itself.
+pub fn Canvas.outer(c: Canvas, id: Id, ids: bool) -> str {
+    c.doc.state.outer(id, ids)
+}
+
+/// The HTML of a frame or part for somebody who is going to change it.
+pub fn Canvas.source(c: Canvas, id: Id) -> str {
+    c.doc.state.source(id)
+}
+
+/// The same for a part in a copy of a component: "copy/part".
+pub fn Canvas.within(c: Canvas, path: str) -> Option<str> {
+    c.doc.state.within_copy(path)
+}
+
+fn without(s: str, chars: [str; 4]) -> str {
+    let out = s.clone()
+    for x in chars {
+        if !x.is_empty() { out = out.replace(x, "") }
+    }
+    out
+}
+
+/// The style sheet that comes before everything in every frame: fonts of the canvas, and its tokens.
+pub fn Canvas.dress(c: Canvas) -> str {
+    let s = c.doc.state
+    let out = ""
+    for home in c.all(.None, "fonts") {
+        for f in c.all(.Some(home), "font") {
+            let family = without(s.get(f, "name") ?? "", ["\"", "\\", "", ""])
+            let asset = s.get(f, "asset") ?? ""
+            let weight = s.get(f, "weight") ?? "400"
+            let style = s.get(f, "style") ?? "normal"
+            out.push("@font-face{font-family:\"$family\";src:url(asset:$asset);font-weight:$weight;font-style:$style;font-display:block")
+            let range: Option<str> = s.get(f, "range")
+            if range is .Some(r) {
+                out.push(";unicode-range:")
+                out.push(r)
+            }
+            out.push("}")
+        }
+    }
+    let tokens: Vec<Id> = []
+    for home in c.all(.None, "tokens") { tokens.append_copy(c.all(.Some(home), "token")) }
+    c.rule_of(mut out, ":root", tokens, "v")
+    for home in c.all(.None, "themes") {
+        for t in c.all(.Some(home), "theme") {
+            let got: Option<str> = s.get(t, "name")
+            let .Some(theme) = got else { continue }
+            let before = "[data-theme=\""
+            before.push(without(theme, ["{", "}", ";", "<"]).replace("\"", ""))
+            before.push("\"]")
+            let key = "v:"
+            key.push(theme)
+            c.rule_of(mut out, before, tokens, key)
+        }
+    }
+    out
+}
+
+priv fn Canvas.rule_of(c: Canvas, mut out: str, before: str, tokens: Vec<Id>, key: str) {
+    let all = ""
+    for t in tokens {
+        let name: Option<str> = c.doc.state.get(t, "name")
+        let value: Option<str> = c.doc.state.get(t, key)
+        if name is .Some(n) && value is .Some(v) {
+            all.push("--")
+            all.push(without(n, ["{", "}", ";", "<"]))
+            all.push(":")
+            all.push(without(v, ["{", "}", ";", "<"]))
+            all.push(";")
+        }
+    }
+    if !all.is_empty() {
+        out.push(before)
+        out.push("{")
+        out.push(all)
+        out.push("}")
+    }
+}
+
+fn once(s: str, what: str, with: str) -> str {
+    let found: Option<u64> = try s.find(what)
+    let .Some(at) = found else { return s.clone() }
+    let out = s[..at].clone()
+    out.push(with)
+    out.push(s[at + what.len()..])
+    out
+}
+
+/// The whole page of a frame. `ids`: for our own screen. `before` goes first in the head.
+pub fn Canvas.page(c: Canvas, frame: Id, ids: bool, before: str) -> str {
+    let s = c.doc.state
+    let html = s.html(frame, ids)
+    let theme = s.get(frame, "theme") ?? ""
+    if !theme.is_empty() {
+        let attr = "<html data-theme=\""
+        attr.push(without(theme, ["\"", "&", "<", ""]))
+        attr.push("\"")
+        html = once(html, "<html", attr)
+    }
+    if s.val(frame, "loose") is .Some(_) { html = once(html, "<html", "<html data-o-loose=\"\"") }
+    let dress = c.dress()
+    let hides: str = if html.contains("data-o-hidden=") { "[data-o-hidden]{display:none!important}" } else { "" }
+    let add = before.clone()
+    if ids || !dress.is_empty() || !hides.is_empty() {
+        add.push("<style data-o-dress>")
+        add.push(dress)
+        if !ids { add.push(hides) }
+        add.push("</style>")
+    }
+    let at: u64 = 0
+    let head: Option<u64> = try html.find("<head")
+    if head is .Some(h) {
+        let close: Option<u64> = try html.find_from(">", h)
+        if close is .Some(e) { at = e + 1 }
+    }
+    let out = html[..at].clone()
+    out.push(add)
+    out.push(html[at..])
+    out
+}
+
+/// A frame or layer as HTML that needs no other file: pictures and fonts stand in it.
+pub fn Canvas.whole(c: Canvas, part: Id) -> str needs { std.sys.Fs } {
+    let frame = c.frame_of(part)
+    let html: str = if frame is .Some(f) && f == part { c.page(part, false, "") } else { c.outer(part, false) }
+    let pieces = html.split("asset:")
+    let out = ""
+    for i in 0..pieces.len() {
+        let piece = pieces[i].clone()
+        if i > 0 && piece.len() >= 64 && piece.is_char_boundary(64) {
+            let got = c.log.asset(piece[..64].clone())
+            if got is .Some(a) {
+                out.push("data:")
+                out.push(a.0)
+                out.push(";base64,")
+                out.push(to_base64(a.1))
+                out.push(piece[64..])
+                continue
+            }
+        }
+        if i > 0 { out.push("asset:") }
+        out.push(piece)
+    }
+    out
+}
+
+pub fn base64(text: str) -> Option<Vec<u8>> {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '=' { end -= 1 }
+    let bare = text[..end].clone()
+    let got = try std.enc.base64_decode_vec(std.bytes.of_str(bare), .StandardNoPad)
+    match got {
+        .Ok(v) => .Some(v.clone()),
+        .Err(_) => .None,
+    }
+}
+
+pub fn to_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}

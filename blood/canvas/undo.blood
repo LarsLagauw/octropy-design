@@ -1,0 +1,210 @@
+/// Undoing and doing again. Only what the person here did: what agents and friends did has its own makers.
+///
+/// Undoing a change writes, as a new change, what each of its operations replaced, but only where nobody wrote
+/// since. So it is sent to friends like anything else.
+namespace design.canvas
+
+/// The changes that are undone together.
+pub struct Step {
+    pub changes: Vec<u64>
+}
+
+pub struct History {
+    pub done: Vec<Step>
+    pub undone: Vec<Step>
+    /// A writer's name that stands for an older one: what undoing put back counts as written by that one.
+    alias: Map<Id, Id>
+    pub grouping: bool
+    group: Vec<u64>
+}
+
+priv const MOST_STEPS: u64 = 1000
+
+pub fn History.new() -> History {
+    History { done: [], undone: [], alias: Map.new(), grouping: false, group: [] }
+}
+
+priv fn History.resolve(h: History, id: Id) -> Id {
+    let a: Option<Id> = h.alias.get_cloned(id)
+    a ?? id
+}
+
+/// A change the person here made.
+pub fn History.record(mut h: History, change: u64) {
+    h.undone = []
+    if h.grouping {
+        h.group.push(change)
+        return
+    }
+    let changes: Vec<u64> = []
+    changes.push(change)
+    h.push(Step { changes })
+}
+
+priv fn History.push(mut h: History, move step: Step) {
+    h.done.push(move step)
+    if h.done.len() > MOST_STEPS { h.done.drop_front(1) }
+}
+
+/// Everything until the group ends is one step.
+pub fn History.group_end(mut h: History) {
+    h.grouping = false
+    if h.group.len() > 0 {
+        let changes = std.mem.replace(mut h.group, [])
+        h.push(Step { changes })
+    }
+}
+
+pub fn History.can_undo(h: History) -> bool {
+    h.done.len() > 0 || h.group.len() > 0
+}
+
+pub fn History.can_redo(h: History) -> bool {
+    h.undone.len() > 0
+}
+
+/// The parts these changes made.
+priv fn made_by(d: Doc, step: Step) -> Set<Id> {
+    let out: Set<Id> = Set.new()
+    for n in step.changes {
+        for b in d.changes[n].back {
+            if b is .Made(id) { let _ = out.insert(id) }
+        }
+    }
+    out
+}
+
+/// Writes, as new operations, what change `n` replaced.
+priv fn Doc.reverse_change(mut d: Doc, mut h: History, n: u64, made: Set<Id>) {
+    let peer = d.changes[n].peer
+    let counter = d.changes[n].start + d.changes[n].len
+    let ops = d.changes[n].ops.clone()
+    let backs = d.changes[n].back.clone()
+    for j in 0..ops.len() {
+        let i = ops.len() - 1 - j
+        counter -= ops[i].len()
+        let id = Id { peer, counter }
+        d.reverse_op(mut h, id, ops[i], backs[i], made)
+    }
+}
+
+/// The part that a text belongs to.
+fn State.owner(s: State, text: Id) -> Option<Id> {
+    let found: Option<u64> = s.text_at.get_cloned(text)
+    let .Some(t) = found else { return .None }
+    .Some(s.texts[t].part)
+}
+
+priv fn Doc.reverse_op(mut d: Doc, mut h: History, id: Id, op: Op, back: Back, made: Set<Id>) {
+    match back {
+        .Skipped => (),
+        .Made(part) => {
+            let up: Option<Place> = d.state.parent(part)
+            if up is .Some(at) && !(at is .Gone) {
+                let found = d.state.find(part)
+                let .Some(i) = found else { return }
+                let pos = d.state.parts[i].pos.clone()
+                let _ = d.act(.Move { part, from: at, to: .Gone, pos })
+            }
+        },
+        .Moved { part, from, pos, moved } => {
+            if made.contains(part) { return }
+            let found = d.state.find(part)
+            let .Some(i) = found else { return }
+            if h.resolve(d.state.parts[i].moved) != h.resolve(id) { return }
+            let here = d.state.place(i)
+            let new = d.act(.Move { part, from: here, to: from, pos: pos.clone() })
+            h.alias.insert(new, h.resolve(moved))
+        },
+        .Wrote { part, key, old, text: _ } => {
+            if made.contains(part) { return }
+            let found = d.state.find(part)
+            let .Some(i) = found else { return }
+            let at = d.state.entry_at(i, key)
+            let .Some(k) = at else { return }
+            if h.resolve(d.state.parts[i].vals[k].by) != h.resolve(id) { return }
+            let val: Write = .Remove
+            let by: Option<Id> = .None
+            if old is .Some(e) {
+                by = .Some(e.by)
+                if e.val is .Some(v) {
+                    match v {
+                        .Json(j) => val = .Json(j.clone()),
+                        .Text(t) => val = .Text(t),
+                    }
+                }
+            }
+            let new = d.act(.Set { part, key: key.clone(), val })
+            if by is .Some(w) { h.alias.insert(new, h.resolve(w)) }
+        },
+        .Typed { text, first, len } => {
+            let owner = d.state.owner(text)
+            let .Some(part) = owner else { return }
+            if made.contains(part) { return }
+            let found: Option<u64> = d.state.text_at.get_cloned(text)
+            let .Some(t) = found else { return }
+            let runs: Vec<Run> = []
+            for l in d.state.texts[t].letters {
+                if !l.hidden && l.id.peer == first.peer && l.id.counter >= first.counter && l.id.counter - first.counter < len {
+                    add_run(mut runs, l.id)
+                }
+            }
+            if runs.len() > 0 { let _ = d.act(.Mark { text, runs, hidden: true }) }
+        },
+        .Marked { text, old } => {
+            let owner = d.state.owner(text)
+            let .Some(part) = owner else { return }
+            if made.contains(part) { return }
+            let found: Option<u64> = d.state.text_at.get_cloned(text)
+            let .Some(t) = found else { return }
+            let hidden = op is .Mark { text: _, runs: _, hidden: true }
+            // Which operation had marked each letter before this one did: what is put back counts as that one's.
+            // Letters never marked go together.
+            let before: Map<Id, Id> = Map.new()
+            let changed: Set<Id> = Set.new()
+            for w in old {
+                if w.hidden == hidden { continue }
+                let _ = changed.insert(w.id)
+                if w.by != w.id { before.insert(w.id, h.resolve(w.by)) }
+            }
+            let none = Id { peer: 0, counter: 0 }
+            let groups: Map<Id, Vec<Run>> = Map.new()
+            let by = h.resolve(id)
+            for l in d.state.texts[t].letters {
+                if !changed.contains(l.id) || l.hidden != hidden || h.resolve(l.by) != by { continue }
+                let got: Option<Id> = before.get_cloned(l.id)
+                let group = got ?? none
+                if !groups.contains(group) { groups.insert(group, []) }
+                let at = groups.index_of_opt(group) ?? 0
+                groups.with_value_mut(at) { runs => add_run(mut runs, l.id) }
+            }
+            for group in groups.keys() {
+                let got: Option<view Vec<Run>> = groups.get_view(group)
+                let .Some(runs) = got else { continue }
+                let new = d.act(.Mark { text, runs: runs.to_owned(), hidden: !hidden })
+                if group != none { h.alias.insert(new, group) }
+            }
+        },
+    }
+}
+
+/// Takes the newest step off and reverses it; gives the change that did so. Steps that have nothing left to
+/// reverse are passed over.
+pub fn Doc.step_back(mut d: Doc, mut h: History, redo: bool, time: u64, who: str) -> bool {
+    h.group_end()
+    loop {
+        let got = if redo { try h.undone.pop() } else { try h.done.pop() }
+        let .Ok(step) = got else { return false }
+        let made = made_by(d, step)
+        for j in 0..step.changes.len() {
+            d.reverse_change(mut h, step.changes[step.changes.len() - 1 - j], made)
+        }
+        let new = d.commit(time, who)
+        if new is .Some(n) {
+            let changes: Vec<u64> = []
+            changes.push(n)
+            if redo { h.push(Step { changes }) } else { h.undone.push(Step { changes }) }
+            return true
+        }
+    }
+}

@@ -1,4 +1,4 @@
-// Run by src/net/tests.rs in two windows at once: Anna (a) has a canvas, Bob (b) pastes her code.
+// Run by blood/app/net_tests.blood in two windows at once: Anna (a) has a canvas, Bob (b) pastes her code.
 const T = parts.together, C = parts.comments, me = WHO === 'a' ? 'Anna' : 'Bob', text = () => document.querySelector('dialog.share')?.textContent ?? '', press = name => [...document.querySelectorAll('dialog.share button')].find(b => b.ariaLabel === name)?.click()
 try {
   await run('share')

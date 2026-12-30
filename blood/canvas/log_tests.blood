@@ -1,0 +1,194 @@
+namespace design.canvas
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let got = try std.sys.Fs.read(path)
+    match got {
+        .Ok(b) => b.clone(),
+        .Err(_) => [],
+    }
+}
+
+fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write(path, bytes.to_vec())
+    assert done is .Ok(_)
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    let got = try std.sys.Fs.exists(path)
+    match got {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } {
+    let done = try append_to(path, bytes)
+    assert done is .Ok(_)
+}
+
+priv fn append_to(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer close(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn repeated(x: u8, n: u64) -> Vec<u8> {
+    Vec.filled(n, x)
+}
+
+/// Cuts a file off at every byte and damages it at many: everything before that place must open, and nothing is
+/// thrown away.
+priv fn half_a_file(folder: str) needs { std.sys.Fs } fails { Failed } {
+    let path = "$folder/a.design"
+    let opened = Log.open(path)?
+    let picture = opened.log.keep("image/png", repeated(7, 500))?
+    let ends: Vec<u64> = []
+    for i in 0..9 {
+        opened.log.add(CHANGES, repeated(i.to_u8(), 40))?
+        ends.push(opened.log.end)
+    }
+    assert opened.log.keep("image/png", repeated(7, 500))? == picture
+    assert opened.log.end == ends[8]
+    let whole = read_bytes(path)
+    let first = ends[0] - 49
+    for cut in 8..whole.len() + 1 {
+        opens(path, whole.view_of()[..cut], cut, ends, first, picture)?
+    }
+    for at in first..whole.len() {
+        let hurt = whole.clone()
+        hurt[at] ^= 0x10
+        opens(path, hurt, at, ends, first, picture)?
+    }
+}
+
+priv fn opens(path: str, bytes: [u8], upto: u64, ends: Vec<u64>, first: u64, picture: str) needs { std.sys.Fs } fails { Failed } {
+    write_bytes(path, bytes)
+    let opened = Log.open(path)?
+    let whole: u64 = 0
+    for e in ends {
+        if e <= upto { whole += 1 }
+    }
+    assert opened.parts.len() == whole
+    assert (opened.log.asset(picture) is .Some(_)) == (upto >= first)
+    let now = read_bytes(path)
+    assert now.len() + opened.lost == std.num.max<u64>(bytes.len(), 8)
+    // What could not be read stands beside it.
+    let rest = beside(path, "rest")
+    if opened.lost > 0 && bytes.len() > 8 {
+        assert read_bytes(rest) == bytes[now.len()..].to_vec()
+    }
+    let gone = try { if std.sys.Fs.exists(rest)? { std.sys.Fs.remove(rest)? } }
+    assert gone is .Ok(_)
+}
+
+test "half a file still opens" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("log")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try half_a_file(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}
+
+priv fn refused(path: str, why: str) needs { std.sys.Fs } {
+    let got = try Log.open(path)
+    match got {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.why.contains(why),
+    }
+}
+
+/// A file of 0.1 or 0.2 is refused and stays byte for byte what it was, with nothing put beside it.
+priv fn old_files(folder: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+    let path = "$folder/old.design"
+    let old = std.bytes.of_str("DESIGN\u{1}\nanything that was in it, \u{0} and more")
+    write_bytes(path, old)
+    refused(path, "made with Octropy Design 0.2; open it with that version")
+    let opened = try Canvas.open(path)
+    assert opened is .Err(e) && e.why.contains("0.2")
+    assert read_bytes(path) == old
+    assert !there("$folder/old.rest")
+    assert !there("$folder/old.new")
+    // A half written heading of an old one, and something else altogether.
+    write_bytes(path, std.bytes.of_str("DESIGN\u{1}"))
+    refused(path, "0.2")
+    assert read_bytes(path) == std.bytes.of_str("DESIGN\u{1}")
+    write_bytes(path, std.bytes.of_str("PK\u{3}\u{4} a zip file"))
+    refused(path, "not a Design file")
+    assert read_bytes(path) == std.bytes.of_str("PK\u{3}\u{4} a zip file")
+    write_bytes(path, std.bytes.of_str("hi"))
+    refused(path, "not a Design file")
+    assert read_bytes(path) == std.bytes.of_str("hi")
+}
+
+test "an older canvas is refused and left as it is" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("log")?
+        defer std.test.TempDir.close_quiet(move dir)
+        old_files(dir.path())
+    }
+}
+
+priv fn one_writer(folder: str) needs { std.sys.Fs } fails { Failed } {
+    let path = "$folder/held.design"
+    let a = Log.open(path)?
+    a.log.hold()?
+    let b = Log.open(path)?
+    let second = try b.log.hold()
+    assert second is .Err(e) && e.why.contains("open in another program")
+    // What looks half written may be on its way from whoever holds it: it is left there.
+    let whole = read_bytes(path)
+    let half = whole.clone()
+    half.append_copy([1, 2, 3])
+    // In place: `Fs.write` would put another file at that name.
+    append(path, [1, 2, 3])
+    let c = Log.open(path)?
+    assert c.lost == 0
+    assert read_bytes(path) == half
+    a.log.release()
+    let d = Log.open(path)?
+    assert d.lost == 3
+    d.log.hold()?
+    d.log.release()
+}
+
+test "two programs cannot write in one file" {
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.Host } {
+            let dir = std.test.TempDir.with_prefix("log")?
+            defer std.test.TempDir.close_quiet(move dir)
+            let got = try one_writer(dir.path())
+            assert got is .Ok(_)
+            if got is .Err(e) { let _ = dbg(e.why.clone()) }
+        }
+    }
+}
+
+priv fn anew(folder: str) needs { std.sys.Fs } fails { Failed } {
+    let path = "$folder/b.design"
+    let a = Log.open(path)?
+    let picture = a.log.keep("image/png", repeated(9, 1000))?
+    for i in 0..5 { a.log.add(CHANGES, repeated(i.to_u8(), 100))? }
+    let before = a.log.end
+    a.log.renew(std.bytes.of_str("all of it"))?
+    assert a.log.end < before
+    assert a.log.asset(picture) is .Some(x) && x.0 == "image/png" && x.1.len() == 1000
+    a.log.add(CHANGES, std.bytes.of_str("one more"))?
+    let b = Log.open(path)?
+    assert b.parts.len() == 2
+    assert b.parts[0] == std.bytes.of_str("all of it")
+    assert b.parts[1] == std.bytes.of_str("one more")
+    assert b.log.asset(picture) is .Some(_)
+    assert !there("$folder/b.new")
+}
+
+test "a file written anew keeps everything" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("log")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let got = try anew(dir.path())
+        assert got is .Ok(_)
+        if got is .Err(e) { let _ = dbg(e.why.clone()) }
+    }
+}

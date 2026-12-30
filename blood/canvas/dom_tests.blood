@@ -1,0 +1,115 @@
+namespace design.canvas
+
+// What a browser's parser (parse5) makes of these, written short: tag[attributes](children), 'text', !comment.
+
+priv fn short(d: Dom, i: u64, mut out: str) {
+    match d.nodes[i].sort {
+        .Text => {
+            out.push("'")
+            out.push(d.nodes[i].text)
+            out.push("'")
+        },
+        .Comment => {
+            out.push("!")
+            out.push(d.nodes[i].text)
+        },
+        .Doctype => {
+            out.push("D:")
+            out.push(d.nodes[i].name)
+        },
+        .Element => {
+            if d.nodes[i].ns == Ns.Svg { out.push("svg:") }
+            if d.nodes[i].ns == Ns.Math { out.push("math:") }
+            out.push(d.nodes[i].name)
+            if d.nodes[i].attrs.len() > 0 {
+                out.push("[")
+                for k in 0..d.nodes[i].attrs.len() {
+                    if k > 0 { out.push(",") }
+                    out.push(d.nodes[i].attrs[k].0)
+                    out.push("=")
+                    out.push(d.nodes[i].attrs[k].1)
+                }
+                out.push("]")
+            }
+            if d.nodes[i].kids.len() > 0 {
+                out.push("(")
+                all_short(d, i, mut out)
+                out.push(")")
+            }
+        },
+    }
+}
+
+priv fn all_short(d: Dom, i: u64, mut out: str) {
+    for k in 0..d.nodes[i].kids.len() {
+        if k > 0 { out.push(" ") }
+        short(d, d.nodes[i].kids[k], mut out)
+    }
+}
+
+priv fn read(html: str) -> str {
+    let out = ""
+    all_short(read_document(html), 0, mut out)
+    out
+}
+
+priv fn within(html: str, inside: str) -> str {
+    let got = read_fragment(html, inside)
+    let out = ""
+    all_short(got.0, got.1, mut out)
+    out
+}
+
+test "a whole page is read as a browser reads it" {
+    assert read("<p>hi") == "html(head body(p('hi')))"
+    assert read("<!DOCTYPE html><title>a &amp; b</title><meta charset=utf-8><body>x") == "D:html html(head(title('a & b') meta[charset=utf-8]) body('x'))"
+    assert read("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>") == "html(head body(ul(li('a') li('b' ul(li('c'))) li('d'))))"
+    assert read("<div>a<p>b<div>c</div>d</p>e</div>") == "html(head body(div('a' p('b') div('c') 'd' p 'e')))"
+    assert read("<table><tr><td>a<td>b</tr><tr><th>c</table>x") == "html(head body(table(tbody(tr(td('a') td('b')) tr(th('c')))) 'x'))"
+    assert read("<table>loose<tr><td>a</td></tr></table>") == "html(head body('loose' table(tbody(tr(td('a'))))))"
+    assert read("<b><i>x</b>y</i>z") == "html(head body(b(i('x')) i('y') 'z'))"
+    assert read("<b><div>x</b>y</div>") == "html(head body(b div(b('x') 'y')))"
+    assert read("<a href=1>one<a href=2>two") == "html(head body(a[href=1]('one') a[href=2]('two')))"
+    assert read("<a><div><a>x</a></div></a>") == "html(head body(a div(a a('x'))))"
+    assert read("<i>1<p>2</i>3</p>4") == "html(head body(i('1') p(i('2') '3') '4'))"
+    assert read("<h1>a<h2>b</h2>") == "html(head body(h1('a') h2('b')))"
+    assert read("<p>a<br></br>b</p></p>") == "html(head body(p('a' br br 'b') p))"
+    assert read("<image src=x><div a=\"1\" A=\"2\" b c=3 d=\"\" e = \"f g\">x</div>") == "html(head body(img[src=x] div[a=1,b=,c=3,d=,e=f g]('x')))"
+    assert read("&lt;&nbsp;&copy;&hellip;&notanentity;&amp &ampx &#65;&#x41;&#128;") == "html(head body('<\u{a0}©…¬anentity;& &x AA€'))"
+    assert read("<a href=\"?a&b=1&amp;c&copy=2&lt=3\">q</a>") == "html(head body(a[href=?a&b=1&c&copy=2&lt=3]('q')))"
+    assert read("<svg viewbox=\"0 0 1 1\" preserveaspectratio=none><lineargradient gradientunits=\"x\"/><foreignobject><div>h</div></foreignobject><g><clippath/></g></svg>after") == "html(head body(svg:svg[viewBox=0 0 1 1,preserveAspectRatio=none](svg:linearGradient[gradientUnits=x] svg:foreignObject(div('h')) svg:g(svg:clipPath)) 'after'))"
+    assert read("<svg><p>out</p></svg>") == "html(head body(svg:svg p('out')))"
+    assert read("<pre>\n\nline</pre><textarea>\nt &amp; <b></textarea>") == "html(head body(pre('\nline') textarea('t & <b>')))"
+    assert read("<style>a>b{c:\"</p>\"}</style><script>if(a<b){\"</div>\"}</script>") == "html(head(style('a>b{c:\"</p>\"}') script('if(a<b){\"</div>\"}')) body)"
+    assert read("<p>one<table><tr><td>t</td></tr></table>two") == "html(head body(p('one' table(tbody(tr(td('t')))) 'two')))"
+    assert read("<!DOCTYPE html><p>one<table></table>") == "D:html html(head body(p('one') table))"
+    assert read("a < b and c <3 <> </ x>") == "html(head body('a < b and c <3 <> ' ! x))"
+    assert read("<template><tr><td>a</td></tr></template>") == "html(head(template(tr(td('a')))) body)"
+    assert read("<form><form><input></form></form>x") == "html(head body(form(input) 'x'))"
+    assert read("<button>a<button>b</button>") == "html(head body(button('a') button('b')))"
+    assert read("<div/>after<br/>x") == "html(head body(div('after' br 'x')))"
+    assert read("<noscript><p>no</p></noscript>") == "html(head(noscript('<p>no</p>')) body)"
+    assert read("a\r\nb\rc") == "html(head body('a\nb\nc'))"
+    assert read("<!-- c --><!DOCTYPE html><html lang=en><head></head><!--g--><body></body><!--i--></html><!--j-->") == "! c  D:html html[lang=en](head !g body !i) !j"
+    assert read("<html><head></head> <body></body> </html> \n") == "html(head ' ' body('  \n'))"
+}
+
+test "a piece is read as a browser reads it in that element" {
+    assert within("<li>a</li><li>b", "ul") == "li('a') li('b')"
+    assert within("<td>a</td><td>b", "tr") == "td('a') td('b')"
+    assert within("<tr><td>a", "table") == "tbody(tr(td('a')))"
+    assert within("<td>x", "div") == "'x'"
+    assert within("<div>a</div>", "p") == "div('a')"
+    assert within("<path d=\"M0\"/><rect/>", "svg") == "svg:path[d=M0] svg:rect"
+    assert within("<title>x</title><meta>", "head") == "title('x') meta"
+    assert within("<head><title>t</title></head><body><p>x</p></body>", "html") == "head(title('t')) body(p('x'))"
+    assert within("a &amp; <b>", "title") == "'a & <b>'"
+    assert within("</div>a</p>b", "div") == "'a' p 'b'"
+    assert within(" \n <p>x</p> \n ", "body") == "' \n ' p('x') ' \n '"
+}
+
+test "every kind of named reference is known" {
+    assert decode("&Aacute;&amp;&nbsp;&mdash;&NotEqualTilde;&CounterClockwiseContourIntegral;", false) == "\u{c1}&\u{a0}\u{2014}\u{2242}\u{338}\u{2233}"
+    assert decode("&AElig &ampx &notit;", false) == "\u{c6} &x \u{ac}it;"
+    assert decode("&ampx &amp= &amp.", true) == "&ampx &amp= &."
+}

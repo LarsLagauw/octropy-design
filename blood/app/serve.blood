@@ -1,0 +1,259 @@
+/// What the page asks for by an address: `/` our own files, `/frame/…` a frame, `/asset/…` a picture or font, `/do/…`
+/// everything else (act.blood).
+namespace design.app
+
+/// The canvas page: our own files, and frames of ours in it. Nothing from anywhere else.
+priv fn page_policy() -> str {
+    "default-src 'none'; script-src $HOME; style-src $HOME 'unsafe-inline'; font-src $HOME; connect-src $HOME; frame-src $HOME; img-src $HOME data: blob:"
+}
+
+/// A frame: whatever is written inside it, and its own pictures and fonts. It reaches no page, no file and no network. One of a
+/// canvas that may load from the internet gets that too, and still no way to send anything back by script, or to reach us.
+priv fn frame_policy(open: bool, sandbox: str) -> str {
+    let web: str = if open { " https:" } else { "" }
+    let eval: str = if open { " 'unsafe-eval'" } else { "" }
+    "$sandbox; default-src 'none'; style-src 'unsafe-inline'$web; script-src 'unsafe-inline'$eval$web; img-src data: blob:$web ${HOME}asset/; font-src data:$web ${HOME}asset/; media-src data: blob:$web ${HOME}asset/"
+}
+
+struct Answer {
+    status: i64
+    kind: str
+    policy: str
+    body: Vec<u8>
+}
+
+priv fn answer(status: i64, kind: str, policy: str, move body: Vec<u8>) -> Answer {
+    Answer { status: status, kind: kind.clone(), policy: policy.clone(), body: body }
+}
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+priv fn html_answer(policy: str, html: str) -> Answer { answer(200, "text/html; charset=utf-8", policy, bytes(html)) }
+priv fn json_answer(json: str) -> Answer { answer(200, "application/json", "", bytes(json)) }
+priv fn nothing() -> Answer { answer(404, "text/plain", "", []) }
+priv fn refused(why: str) -> Answer { answer(500, "text/plain; charset=utf-8", "", bytes(why)) }
+
+priv fn replaced(t: str, from: str, to: str) -> str {
+    std.text.join(std.text.split(t, from), to)
+}
+
+priv fn once(t: str, from: str, to: str) -> str {
+    let parts = std.text.splitn(t, from, 2)
+    std.text.join(parts, to)
+}
+
+/// Up to the first `at`, and what comes after it.
+priv fn cut(t: str, at: str) -> (str, str) {
+    let parts = std.text.splitn(t, at, 2)
+    // Strings of their own, so that they can be kept.
+    let first = ""
+    let rest = ""
+    if parts.len() > 0 { first.push(parts[0]) }
+    if parts.len() > 1 { rest.push(parts[1]) }
+    (first, rest)
+}
+
+priv fn is_hex(c: u8) -> bool { std.text.is_ascii_hexdigit(c) }
+
+/// Turns every `from` that stands before the name of a picture or font (64 hex digits) into `to`.
+priv fn swap(t: str, from: str, to: str) -> str {
+    let parts = std.text.split(t, from)
+    if parts.len() < 2 { return t.clone() }
+    let out: str = parts[0].clone()
+    for i in 1..parts.len() {
+        let after = parts[i].clone()
+        let hashed = after.len() >= 64
+        if hashed {
+            for j in 0..64 {
+                if !is_hex(after.byte(j)) {
+                    hashed = false
+                    break
+                }
+            }
+        }
+        out.push(if hashed { to } else { from })
+        out.push(after)
+    }
+    out
+}
+
+/// A picture's name in the file, "asset:<hash>", as the address it is shown from. And the other way round.
+priv fn shown(html: str) -> str { swap(html, "asset:", "/asset/") }
+priv fn kept(html: str) -> str { swap(replaced(html, "${HOME}asset/", "/asset/"), "/asset/", "asset:") }
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = std.text.ascii_lower(c)
+    if low >= 'a' && low <= 'f' { return .Some(low - 'a' + 10) }
+    .None
+}
+
+/// "a%20b" as "a b".
+priv fn unpercent(t: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '%' && i + 2 < t.len() {
+            if hex_value(t.byte(i + 1)) is .Some(high) && hex_value(t.byte(i + 2)) is .Some(low) {
+                out.push(high * 16 + low)
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// "<canvas>/<part>".
+priv fn part_of(path: str) -> Option<(u64, design.canvas.Id)> {
+    let (c, id) = cut(path, "/")
+    let number: Option<u64> = try std.num.parse_u64(c)
+    let .Some(n) = number else { return .None }
+    let .Some(part) = design.canvas.Id.parse(id) else { return .None }
+    .Some((n, part))
+}
+
+fn App.serve(mut app: App, task: u64, url: str, key: str, name: str, body: Vec<u8>) needs { Sys, design.host.Host } {
+    let rest = part(url, if url.starts_with(HOME) { HOME.len() } else { url.len() }, url.len())
+    let (path, query) = cut(rest, "?")
+    let keyed = key == app.key
+    // What takes a while answers later.
+    if keyed && path == "do/eyedropper" {
+        let tag = app.tag()
+        app.waiting.insert(tag, .Colour { task: task })
+        design.host.Host.sample_colour(tag)
+        return
+    }
+    if keyed && path == "do/choose" {
+        let ask = parsed_bytes(body)
+        let tag = app.tag()
+        let save = maybe_word(ask, "save")
+        app.waiting.insert(tag, .Choose { task: task, save: save.is_some() })
+        let kinds: Vec<str> = []
+        for k in things(ask, "kinds") { if k.as_str() is .Some(s) { kinds.push(s) } }
+        design.host.Host.choose(design.host.Choose { save: save, folder: yes(ask, "folder"), kinds: kinds }, tag)
+        return
+    }
+    if keyed && path == "do/shoot" {
+        let ask = parsed_bytes(body)
+        // `keep`: it is the picture of the canvas for the list.
+        let then: Then = match maybe_word(ask, "keep") {
+            .Some(canvas) => .Keep { task: task, file: app.picture(canvas) }
+            .None => .Reply { task: task }
+        }
+        app.shoot(ask, move then)
+        return
+    }
+    let a = app.at_once(path, query, keyed, name, body)
+    design.host.Host.respond(task, a.status, a.kind, a.policy, a.body)
+}
+
+fn App.at_once(mut app: App, path: str, query: str, keyed: bool, name: str, body: Vec<u8>) -> Answer needs { Sys, design.host.Host } {
+    let (first, rest) = cut(path, "/")
+    match first {
+        "" => html_answer(page_policy(), replaced(own_text("index.html"), "KEY", app.key))
+        // Ours goes first in the head, before anything of the frame itself runs.
+        "frame" => app.frame_answer(rest, "<script>${own_text("frame.js")}</script>", "sandbox allow-scripts")
+        // A prototype: our own page around it, and its frames with what makes them work.
+        "play" => html_answer(page_policy(), replaced(own_text("player.html"), "KEY", app.key))
+        "run" => app.frame_answer(rest, "<script>${own_text("run.js")}</script><style>[data-o-hidden]{display:none!important}</style>", "sandbox allow-scripts allow-forms allow-modals")
+        "version" => app.version_answer(rest)
+        "picture" => {
+            if rest.len() != 32 || rest.contains("/") || rest.contains(".") || rest.contains("\\") { return nothing() }
+            let file = std.path.join(std.path.join(app.keep, "pictures"), "$rest.png")
+            let read = try std.sys.Fs.read(file)
+            match move read {
+                .Ok(b) => answer(200, "image/png", "", b)
+                .Err(_) => nothing()
+            }
+        }
+        "still" => app.still_answer(rest, query)
+        "part" => app.part_answer(rest)
+        "asset" => app.asset_answer(rest)
+        "do" => {
+            if !keyed { return nothing() }
+            let done = try app.act(rest, body, unpercent(name))
+            match move done {
+                .Ok(result) => json_answer(shown(result.encode()))
+                .Err(e) => refused(e.why)
+            }
+        }
+        _ => own_file(path)
+    }
+}
+
+/// Our own files, by their ending.
+priv fn own_file(path: str) -> Answer needs { Sys } {
+    let kind: str = if path.ends_with(".css") { "text/css" } else if path.ends_with(".js") { "text/javascript" } else if path.ends_with(".woff2") { "font/woff2" } else { return nothing() }
+    // What only the program itself reads.
+    if path == "inspect.js" { return nothing() }
+    match own(path) {
+        .Some(b) => answer(200, kind, "", b)
+        .None => nothing()
+    }
+}
+
+fn App.frame_answer(mut app: App, rest: str, before: str, sandbox: str) -> Answer {
+    let .Some((c, id)) = part_of(rest) else { return nothing() }
+    let .Some(i) = app.place(c) else { return nothing() }
+    if app.canvases[i].canvas.frame_of(id) != .Some(id) { return nothing() }
+    let html = app.canvases[i].canvas.page(id, true, before)
+    html_answer(frame_policy(app.canvases[i].canvas.online(), sandbox), shown(html))
+}
+
+/// A frame or component as it was: "<canvas>/<part>/<version>". No scripts.
+fn App.version_answer(mut app: App, rest: str) -> Answer {
+    let (c, more) = cut(rest, "/")
+    let (part, version) = cut(more, "/")
+    let .Some((n, id)) = part_of("$c/$part") else { return nothing() }
+    let .Some(i) = app.place(n) else { return nothing() }
+    let then = try app.canvases[i].canvas.back_then(id, version)
+    let .Ok((html, _)) = then else { return nothing() }
+    let dressed = once(html, "<head>", "<head><style>${app.canvases[i].canvas.dress()}[data-o-hidden]{display:none!important}</style>")
+    html_answer(frame_policy(false, "sandbox"), shown(dressed))
+}
+
+/// A frame by itself, for a picture of it. `only`: one layer of it, and nothing behind it.
+fn App.still_answer(mut app: App, rest: str, query: str) -> Answer {
+    let .Some((c, id)) = part_of(rest) else { return nothing() }
+    let .Some(i) = app.place(c) else { return nothing() }
+    let only: Option<str> = .None
+    for p in std.text.split(query, "&") {
+        if p.starts_with("only=") {
+            let o: str = p[5..]
+            let fine = true
+            for j in 0..o.len() {
+                let b = o.byte(j)
+                if !(std.text.is_ascii_digit(b) || b == '@' || b == '/') { fine = false }
+            }
+            if fine { only = .Some(o.clone()) }
+        }
+    }
+    let alone: str = match only {
+        .Some(o) => "<style>html,body{background:none!important}body *{visibility:hidden!important}[data-o=\"$o\"],[data-o=\"$o\"] *{visibility:visible!important}</style>"
+        .None => ""
+    }
+    let html = app.canvases[i].canvas.page(id, only.is_some(), "")
+    let html = once(html, "</head>", "<style>[data-o-hidden]{display:none!important}html{overflow:hidden}</style>$alone</head>")
+    html_answer(frame_policy(app.canvases[i].canvas.online(), "sandbox allow-scripts"), shown(html))
+}
+
+/// One element by itself, for its picture in a list. No scripts.
+fn App.part_answer(mut app: App, rest: str) -> Answer {
+    let .Some((c, id)) = part_of(rest) else { return nothing() }
+    let .Some(i) = app.place(c) else { return nothing() }
+    let dress = app.canvases[i].canvas.dress()
+    let outer = app.canvases[i].canvas.outer(id, false)
+    let html = "<!DOCTYPE html><html><head><style>${dress}html,body{margin:0;height:100%}body{display:grid;place-items:center;font-family:Inter,sans-serif;overflow:hidden}body>*{position:static!important;margin:0!important}</style></head><body>$outer</body></html>"
+    html_answer(frame_policy(false, "sandbox"), shown(html))
+}
+
+fn App.asset_answer(mut app: App, name: str) -> Answer needs { Sys } {
+    for i in 0..app.canvases.len() {
+        if app.canvases[i].canvas.asset(name) is .Some((kind, b)) {
+            return answer(200, kind, "sandbox; default-src 'none'; style-src 'unsafe-inline'", b)
+        }
+    }
+    nothing()
+}

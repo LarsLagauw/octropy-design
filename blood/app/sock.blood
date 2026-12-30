@@ -1,0 +1,111 @@
+/// A socket that is read and written without ever waiting: what cannot go yet waits here, and the system says when there is
+/// something (`Ready`). The number of the file is held as it is; std's linear handle is taken for the time of a call.
+namespace design.app
+
+struct Sock {
+    fd: i32
+    out: std.bytes.Bytes
+    sent: u64
+    writing: bool
+    /// What came in; from `at` on it is not used yet.
+    into: std.bytes.Bytes
+    at: u64
+}
+
+fn Sock.new(move fd: std.os.Fd) -> Sock needs { Sys, design.host.Host } {
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => () }
+    let raw = std.os.into_raw(move fd)
+    design.host.Host.watch(raw, false)
+    Sock { fd: raw, out: std.bytes.Bytes.new(), sent: 0, writing: false, into: std.bytes.Bytes.new(), at: 0 }
+}
+
+/// False when the other side is gone.
+fn Sock.write(mut s: Sock, bytes: [u8]) -> bool needs { Sys, design.host.Host } {
+    s.out.push_bytes(bytes)
+    s.flush()
+}
+
+fn Sock.flush(mut s: Sock) -> bool needs { Sys, design.host.Host } {
+    let fd = std.os.from_raw(s.fd)
+    let fine = true
+    while s.sent < s.out.len() {
+        let went = try std.sys.Net.send_from(fd, s.out, s.sent)
+        match went {
+            .Ok(n) => {
+                if n == 0 { break }
+                s.sent += n
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fine = false }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if !fine || s.sent >= s.out.len() {
+        s.out.clear()
+        s.sent = 0
+        if s.writing { design.host.Host.unwatch(s.fd, true) }
+        s.writing = false
+    } else if !s.writing {
+        design.host.Host.watch(s.fd, true)
+        s.writing = true
+    }
+    fine
+}
+
+/// Reads what is there into `into`. False when the other side is gone.
+fn Sock.fill(mut s: Sock) -> bool needs { Sys } {
+    let fd = std.os.from_raw(s.fd)
+    let fine = true
+    // Not without end: the rest comes with the next word of the system.
+    for turn in 0..256 {
+        let got = try std.sys.Net.recv_upto(fd, mut s.into, 65536)
+        match got {
+            .Ok(n) => {
+                if n == 0 {
+                    fine = false
+                    break
+                }
+            }
+            .Err(e) => {
+                if e.kind != .WouldBlock { fine = false }
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    fine
+}
+
+/// How much came in and waits.
+fn Sock.have(s: Sock) -> u64 { s.into.len() - s.at }
+
+/// A byte of what waits.
+fn Sock.byte(s: Sock, n: u64) -> u8 { s.into.byte(s.at + n) }
+
+/// A piece of what waits.
+fn Sock.take(s: Sock, from: u64, to: u64) -> Vec<u8> { s.into.view_range(s.at + from, s.at + to).to_vec() }
+
+/// The first `n` bytes of what waits are dealt with.
+fn Sock.used(mut s: Sock, n: u64) {
+    s.at += n
+    if s.at >= s.into.len() {
+        s.into.clear()
+        s.at = 0
+    } else if s.at > 1 << 16 && s.at > s.into.len() / 2 {
+        // Moved down only now and then, so that each byte is moved once or so.
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.into.view_range(s.at, s.into.len()))
+        s.into = rest
+        s.at = 0
+    }
+}
+
+fn Sock.close(mut s: Sock) needs { Sys, design.host.Host } {
+    if s.fd < 0 { return }
+    design.host.Host.unwatch(s.fd, false)
+    if s.writing { design.host.Host.unwatch(s.fd, true) }
+    std.sys.Net.close(std.os.from_raw(s.fd)) catch { std.sys.IoError { .. } => () }
+    s.fd = -1
+}

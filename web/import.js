@@ -159,7 +159,7 @@ async function svg(text, name, at) {
   return pick({ f: S.frames.find(f => f.id === id), id: null })
 }
 
-/* ---- PDF: every page a frame. Rust reads it. ---- */
+/* ---- PDF: every page a frame. The program reads it. ---- */
 
 async function pdf(file, name, [x, y]) {
   notice('Reading the PDF…')

@@ -1,0 +1,225 @@
+/// The menu bar, the file panels and the colour sampler.
+namespace design.host
+
+priv const CONTROL: u64 = 1 << 18
+priv const OPTION: u64 = 1 << 19
+priv const SHIFT: u64 = 1 << 17
+priv const COMMAND: u64 = 1 << 20
+
+priv struct Shortcut { key: str, mask: u64 }
+
+/// "CmdOrCtrl+Shift+Z" as the Mac wants it; nothing for a key it cannot show.
+priv fn shortcut(text: str) -> Option<Shortcut> {
+    let parts = text.split("+")
+    if parts.len() == 0 { return .None }
+    let mask: u64 = 0
+    for i in 0..parts.len() - 1 {
+        match parts[i] {
+            "CmdOrCtrl" => mask |= COMMAND
+            "Ctrl" => mask |= CONTROL
+            "Alt" => mask |= OPTION
+            "Shift" => mask |= SHIFT
+            _ => return .None
+        }
+    }
+    let name: str = parts[parts.len() - 1]
+    let key: str = match name {
+        "Backquote" | "`" => "`"
+        "Backslash" | "\\" => "\\"
+        "BracketLeft" | "[" => "["
+        "BracketRight" | "]" => "]"
+        "Comma" | "," => ","
+        "Equal" | "=" => "="
+        "Minus" | "-" => "-"
+        "Period" | "." => "."
+        "Quote" | "'" => "'"
+        "Semicolon" | ";" => ";"
+        "Slash" | "/" => "/"
+        "Space" => " "
+        "Tab" => "\u{9}"
+        "Backspace" => "\u{8}"
+        "Enter" => "\u{d}"
+        "Delete" => "\u{7f}"
+        "Home" => "\u{F729}"
+        "End" => "\u{F72B}"
+        "PageUp" => "\u{F72C}"
+        "PageDown" => "\u{F72D}"
+        "Escape" => "\u{1b}"
+        _ => letter_or_digit(name) ?? return .None
+    }
+    .Some(Shortcut { key: key, mask: mask })
+}
+
+/// "K", "KeyK", "3" or "Digit3".
+priv fn letter_or_digit(name: str) -> Option<str> {
+    let last: str = if name.len() == 1 { name.clone() } else if name.len() == 4 && name.starts_with("Key") { "${name[3..4]}" } else if name.len() == 6 && name.starts_with("Digit") { "${name[5..6]}" } else { return .None }
+    let c = last.byte(0)
+    if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return .None }
+    .Some(std.text.ascii_lower_str(last))
+}
+
+priv fn menu(title: str) -> Obj needs { Cocoa } {
+    let made = Cocoa.autorelease(Cocoa.init_menu(Cocoa.alloc(Cocoa.NSMenu()), ns(title)))
+    Cocoa.set_autoenables(made, false)
+    made
+}
+
+priv fn item(title: str, action: Option<Obj>, key: str, mask: u64) -> Obj needs { Cocoa } {
+    let made = Cocoa.autorelease(Cocoa.init_item(Cocoa.alloc(Cocoa.NSMenuItem()), ns(title), action, ns(key)))
+    if mask != 0 { Cocoa.set_modifiers(made, mask) }
+    made
+}
+
+/// What the system does itself (copy, paste) stays with the system, so that it also works in fields.
+priv fn own(h: u64, what: str, name: str) -> Option<Obj> needs { Cocoa, Rt, std.mem.Arena } {
+    let made = match what {
+        "-" => Cocoa.separator(Cocoa.NSMenuItem())
+        "about" => {
+            let one = item("About $name", .Some(sel("showAbout:")), "", 0)
+            Cocoa.set_target(one, delegate_of(h))
+            one
+        }
+        "hide" => item("Hide $name", .Some(sel("hide:")), "h", COMMAND)
+        "hideOthers" => item("Hide Others", .Some(sel("hideOtherApplications:")), "h", COMMAND | OPTION)
+        "showAll" => item("Show All", .Some(sel("unhideAllApplications:")), "", 0)
+        "services" => {
+            let one = item("Services", .None, "", 0)
+            let sub = menu("Services")
+            Cocoa.set_services_menu(app(), sub)
+            Cocoa.set_submenu(one, sub)
+            one
+        }
+        "copy" => item("Copy", .Some(sel("copy:")), "c", COMMAND)
+        "cut" => item("Cut", .Some(sel("cut:")), "x", COMMAND)
+        "paste" => item("Paste", .Some(sel("paste:")), "v", COMMAND)
+        "all" => item("Select All", .Some(sel("selectAll:")), "a", COMMAND)
+        "minimize" => item("Minimize", .Some(sel("performMiniaturize:")), "m", COMMAND)
+        "zoom" => item("Zoom", .Some(sel("performZoom:")), "", 0)
+        "fullscreen" => item("Toggle Full Screen", .Some(sel("toggleFullScreen:")), "f", COMMAND | CONTROL)
+        _ => return .None
+    }
+    .Some(made)
+}
+
+priv fn word(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// What the about panel shows; kept for when it is asked for.
+priv fn about_options(name: str, version: str) -> Obj needs { Cocoa } {
+    let options = Cocoa.dictionary(Cocoa.NSMutableDictionary())
+    Cocoa.set_object(options, ns(name), ns("ApplicationName"))
+    Cocoa.set_object(options, ns(version), ns("ApplicationVersion"))
+    options
+}
+
+priv fn menus(h: u64, spec: std.json.Value, name: str, version: str) needs { Cocoa, Rt, std.mem.Arena } {
+    let pool = Rt.pool_push()
+    let bar = menu("")
+    let count = spec.len()
+    for i in 0..count {
+        let .Some(one) = spec.at_view(i) else { continue }
+        let title = word(one, "name")
+        let sub = menu(title)
+        let .Some(items) = one.get_view("items") else { continue }
+        for j in 0..items.len() {
+            let .Some(entry) = items.at_view(j) else { continue }
+            let what = entry.as_str() ?? ""
+            let made = match own(h, what, name) {
+                .Some(o) => o
+                .None => {
+                    let k = shortcut(word(entry, "key"))
+                    let key: str = ""
+                    let mask: u64 = 0
+                    if k is .Some(s) {
+                        key = s.key.clone()
+                        mask = s.mask
+                    }
+                    let made = item(word(entry, "name"), .Some(sel("menuPicked:")), key, mask)
+                    Cocoa.set_target(made, delegate_of(h))
+                    Cocoa.set_represented(made, ns(word(entry, "id")))
+                    made
+                }
+            }
+            if what == "about" { Cocoa.set_represented(made, about_options(name, version)) }
+            Cocoa.add_item(sub, made)
+        }
+        let head = item(title, .None, "", 0)
+        Cocoa.set_submenu(head, sub)
+        Cocoa.add_item(bar, head)
+    }
+    Cocoa.set_main_menu(app(), bar)
+    Rt.pool_pop(pool)
+}
+
+// ---- the file panels ----
+
+priv fn chosen(panel: Obj, save: bool, code: i64) -> Vec<str> needs { Cocoa } {
+    let paths: Vec<str> = []
+    // 1: OK.
+    if code != 1 { return paths }
+    if save {
+        if Cocoa.url(panel) is .Some(u) { paths.push(text_of(Cocoa.path(u))) }
+    } else {
+        let all = Cocoa.urls(panel)
+        for i in 0..Cocoa.count(all) { paths.push(text_of(Cocoa.path(Cocoa.at(all, i)))) }
+    }
+    paths
+}
+
+/// The system's own panel for files, on the canvas window; `Chosen` brings the answer.
+priv fn choose(h: u64, what: Choose, tag: u64) needs { Cocoa, Rt, Gcd, objc.BlockRuntime } {
+    let .Some(m) = shown(h, .Main) else {
+        push(h, Event.Chosen { tag: tag, paths: [] })
+        return
+    }
+    let pool = Rt.pool_push()
+    let save = what.save is .Some(_) && !what.folder
+    let panel = if save { Cocoa.save_panel(Cocoa.NSSavePanel()) } else { Cocoa.open_panel(Cocoa.NSOpenPanel()) }
+    if what.folder {
+        Cocoa.set_choose_folders(panel, true)
+        Cocoa.set_choose_files(panel, false)
+    } else if save {
+        Cocoa.set_can_create(panel, true)
+        if what.save is .Some(name) { Cocoa.set_name_field(panel, ns(name)) }
+    } else {
+        Cocoa.set_choose_files(panel, true)
+        Cocoa.set_choose_folders(panel, false)
+        Cocoa.set_choose_many(panel, true)
+    }
+    if !what.kinds.is_empty() {
+        let types = Cocoa.array(Cocoa.NSMutableArray())
+        for k in what.kinds { Cocoa.add_object(types, ns(k)) }
+        Cocoa.set_file_types(panel, types)
+    }
+    let done = Cocoa.code_block() { code => push(h, Event.Chosen { tag: tag, paths: chosen(panel, save, code) }) }
+    Cocoa.sheet(panel, m.window, done)
+    objc.once_block_release(move done)
+    Rt.pool_pop(pool)
+}
+
+// ---- a colour from the screen ----
+
+priv fn hex2(v: f64) -> str {
+    let n = (v * 255.0 + 0.5).to_u8()
+    let s: str = std.enc.hex_str([n])
+    s
+}
+
+priv fn hex_of(colour: Option<Obj>) -> Option<str> needs { Cocoa } {
+    let .Some(c) = colour else { return .None }
+    let .Some(c) = Cocoa.in_space(c, Cocoa.srgb(Cocoa.NSColorSpace())) else { return .None }
+    let r = hex2(Cocoa.red(c))
+    let g = hex2(Cocoa.green(c))
+    let b = hex2(Cocoa.blue(c))
+    .Some("#$r$g$b")
+}
+
+priv fn sample_colour(h: u64, tag: u64) needs { Cocoa, Rt, Gcd, objc.BlockRuntime } {
+    let pool = Rt.pool_push()
+    let done = Cocoa.one_block() { colour => push(h, Event.Colour { tag: tag, hex: hex_of(colour) }) }
+    Cocoa.show_sampler(Cocoa.autorelease(Cocoa.make(Cocoa.NSColorSampler())), done)
+    objc.once_block_release(move done)
+    Rt.pool_pop(pool)
+}

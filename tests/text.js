@@ -27,6 +27,8 @@ ok('typing nothing saves nothing', (await html(id)) === `<${h.tag}>Where to</${h
 await parts.startTyping(f, id, { all: true }); await talk(f, 'format', { what: 'bold' }); await talk(f, 'format', { what: 'style', value: ['font-size', '40px'] }); await talk(f, 'format', { what: 'createLink', value: 'https://example.org' })
 await parts.stopTyping(); src = await html(id)
 ok('size and link on the selected words', /font-size: ?40px/.test(src) && src.includes('href="https://example.org"') && !src.includes('<font') && !src.includes('o-mark'), src)
+await wait(150); await talk(f, 'edit', { id }); const shown = (await talk(f, 'done')).html, words_ = s => s.replace(/<[^>]*>/g, '')
+ok('what is shown is what was saved, not twice', words_(shown) === words_(src.replace(/^<[^>]*>|<\/[^>]*>$/g, '')), [shown, src])
 await run('undo')
 await pick({ f, id })
 const look = async (...props) => (await talk(f, 'read', { ids: [id], props }))[0].look

@@ -1,0 +1,283 @@
+/// CMaps: which character a code of a composite font stands for, and which text (ToUnicode).
+namespace design.pdf
+
+struct CodeRange {
+    bytes: u64
+    from: u64
+    to: u64
+}
+
+struct CidRange {
+    from: u64
+    to: u64
+    cid: u64
+}
+
+struct CodeMap {
+    space: Vec<CodeRange>
+    ranges: Vec<CidRange>
+    singles: Map<u64, u64>
+    text: Map<u64, str>
+    /// Code and character number are the same.
+    identity: bool
+    /// The codes are Unicode already.
+    unicode: bool
+    vertical: bool
+    /// The ranges of one of Adobe's predefined maps, in order; `ranges` and `singles` come before them.
+    under: Vec<CidRange>
+    /// The collection such a map says its character numbers are of.
+    collection: str
+}
+
+fn CodeMap.empty() -> CodeMap {
+    CodeMap { space: [], ranges: [], singles: Map.new(), text: Map.new(), identity: false, unicode: false, vertical: false, under: [], collection: "" }
+}
+
+/// The map of this name: one of Adobe's, or two bytes for one number (`Identity`, and any that is not known).
+fn CodeMap.named(name: str) -> CodeMap {
+    let m = CodeMap.empty()
+    m.unicode = name.contains("UCS2") || name.contains("UTF16")
+    let found = packed_map(name)
+    if found.2 != "" {
+        if found.0 != "" {
+            let base = packed_map(found.0)
+            m.under = m.unpack(base.2)
+            m.ranges = m.unpack(found.2)
+        } else {
+            m.under = m.unpack(found.2)
+        }
+        m.collection = found.1
+        return m
+    }
+    m.vertical = name.ends_with("-V")
+    m.identity = true
+    m.space.push(CodeRange { bytes: 2, from: 0, to: 0xFFFF })
+    m
+}
+
+/// A number written seven bits a byte, the low ones first.
+fn varint(b: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() && shift < 35 {
+        let byte = b[at].to_u64()
+        at += 1
+        n |= (byte & 127) << shift
+        if byte < 128 { break }
+        shift += 7
+    }
+    n
+}
+
+/// The ranges of a packed map; its code spaces and direction become this map's.
+fn CodeMap.unpack(mut m: CodeMap, packed: str) -> Vec<CidRange> {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(packed), .Standard) catch { _ => return [] }
+    let plain = std.compress.deflate.inflate_zlib(bytes.view_of(), std.compress.deflate.Options { max_out: 1_000_000 }) catch { _ => return [] }
+    if plain.len() < 2 { return [] }
+    m.vertical = plain[0] == 1
+    m.space = []
+    let at: u64 = 2
+    for _ in 0..plain[1].to_u64() {
+        let size = be(plain.view_of(), at, 1)
+        m.space.push(CodeRange { bytes: size, from: be(plain.view_of(), at + 1, size), to: be(plain.view_of(), at + 1 + size, size) })
+        at += 1 + 2 * size
+    }
+    let count = least(varint(plain.view_of(), mut at), 100_000)
+    let out: Vec<CidRange> = []
+    let next: u64 = 0
+    for _ in 0..count {
+        let from = next + varint(plain.view_of(), mut at)
+        out.push(CidRange { from, to: from, cid: 0 })
+        next = from + 1
+    }
+    // The gaps were counted from the end of the range before, so each start moves on by the lengths before it.
+    let shift: u64 = 0
+    for i in 0..count {
+        let more = varint(plain.view_of(), mut at)
+        out[i].from += shift
+        out[i].to = out[i].from + more
+        shift += more
+    }
+    let expected: u64 = 0
+    for i in 0..count {
+        let z = varint(plain.view_of(), mut at)
+        let cid = if (z & 1) == 0 { expected + z / 2 } else if expected > z / 2 { expected - z / 2 - 1 } else { 0 }
+        out[i].cid = cid
+        expected = cid + (out[i].to - out[i].from) + 1
+    }
+    out
+}
+
+fn big(bytes: Vec<u8>) -> u64 {
+    let v: u64 = 0
+    for i in 0..least(bytes.len(), 4) { v = (v << 8) | bytes[i].to_u64() }
+    v
+}
+
+/// UTF-16, as ToUnicode writes it.
+fn utf16(bytes: Vec<u8>) -> str {
+    let out = ""
+    let i: u64 = 0
+    if bytes.len() == 1 {
+        push_code(mut out, bytes[0].to_u64())
+        return out
+    }
+    while i + 1 < bytes.len() {
+        let u = (bytes[i].to_u64() << 8) | bytes[i + 1].to_u64()
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < bytes.len() {
+            let low = (bytes[i].to_u64() << 8) | bytes[i + 1].to_u64()
+            if low >= 0xDC00 && low < 0xE000 {
+                i += 2
+                push_code(mut out, 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00))
+                continue
+            }
+        }
+        push_code(mut out, u)
+    }
+    out
+}
+
+fn push_code(mut out: str, code: u64) {
+    if code <= 0x10FFFF { std.text.push_scalar(mut out, code.to_u32()) }
+}
+
+fn CodeMap.read(mut m: CodeMap, d: [u8]) {
+    let s = Scan { at: 0 }
+    let pending: Vec<Val> = []
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        if steps > 400_000 { break }
+        match s.next(d) {
+            .Eof => break,
+            .Val(v) => if pending.len() < 1000 { pending.push(v.clone()) },
+            .Op(o) => {
+                if o == "usecmap" && pending.len() > 0 {
+                    let name = pending[pending.len() - 1].name() ?? ""
+                    if name.starts_with("Identity") {
+                        m.identity = true
+                        m.space.push(CodeRange { bytes: 2, from: 0, to: 0xFFFF })
+                    }
+                } else if o == "endcodespacerange" {
+                    m.ranges_of_codes(pending)
+                } else if o == "endcidrange" || o == "endnotdefrange" {
+                    if o == "endcidrange" { m.cid_ranges(pending) }
+                } else if o == "endcidchar" {
+                    let i: u64 = 0
+                    while i + 1 < pending.len() {
+                        if pending[i] is .Str(code) && pending[i + 1] is .Num(cid) && m.singles.len() < 70_000 {
+                            m.singles.insert(big(code.clone()), small_number(cid))
+                        }
+                        i += 2
+                    }
+                } else if o == "endbfchar" {
+                    let i: u64 = 0
+                    while i + 1 < pending.len() {
+                        if pending[i] is .Str(code) && m.text.len() < 70_000 {
+                            let key = big(code.clone())
+                            if pending[i + 1] is .Str(to) { m.text.insert(key, utf16(to.clone())) }
+                            if pending[i + 1] is .Name(n) { m.text.insert(key, n.clone()) }
+                        }
+                        i += 2
+                    }
+                } else if o == "endbfrange" {
+                    m.text_ranges(pending)
+                }
+                pending = []
+            },
+            _ => (),
+        }
+    }
+}
+
+fn CodeMap.ranges_of_codes(mut m: CodeMap, v: Vec<Val>) {
+    let i: u64 = 0
+    while i + 1 < v.len() {
+        if v[i] is .Str(a) && v[i + 1] is .Str(b) && m.space.len() < 100 {
+            m.space.push(CodeRange { bytes: a.len(), from: big(a.clone()), to: big(b.clone()) })
+        }
+        i += 2
+    }
+}
+
+fn CodeMap.cid_ranges(mut m: CodeMap, v: Vec<Val>) {
+    let i: u64 = 0
+    while i + 2 < v.len() {
+        if v[i] is .Str(a) && v[i + 1] is .Str(b) && v[i + 2] is .Num(cid) && m.ranges.len() < 20_000 {
+            m.ranges.push(CidRange { from: big(a.clone()), to: big(b.clone()), cid: small_number(cid) })
+        }
+        i += 3
+    }
+}
+
+fn CodeMap.text_ranges(mut m: CodeMap, v: Vec<Val>) {
+    let i: u64 = 0
+    while i + 2 < v.len() {
+        if v[i] is .Str(a) && v[i + 1] is .Str(b) {
+            let from = big(a.clone())
+            let to = big(b.clone())
+            if to >= from && to - from < 65_536 && m.text.len() < 70_000 {
+                match v[i + 2] {
+                    .Str(first) => {
+                        for k in 0..to - from + 1 {
+                            // The last unit counts up.
+                            let next = first.clone()
+                            if next.len() >= 1 {
+                                let n = next.len()
+                                let low = next[n - 1].to_u64() + k
+                                next[n - 1] = (low & 255).to_u8()
+                                if n >= 2 { next[n - 2] = ((next[n - 2].to_u64() + (low >> 8)) & 255).to_u8() }
+                            }
+                            m.text.insert(from + k, utf16(next))
+                        }
+                    },
+                    .Arr(all) => {
+                        for k in 0..least(all.len(), to - from + 1) {
+                            if all[k] is .Str(t) { m.text.insert(from + k, utf16(t.clone())) }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        i += 3
+    }
+}
+
+fn CodeMap.cid(m: CodeMap, code: u64) -> u64 {
+    let one: Option<u64> = m.singles.get_cloned(code)
+    if one is .Some(c) { return c }
+    for r in m.ranges {
+        if code >= r.from && code <= r.to { return r.cid + (code - r.from) }
+    }
+    let low: u64 = 0
+    let high = m.under.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.under[mid].to < code {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low < m.under.len() && code >= m.under[low].from { return m.under[low].cid + (code - m.under[low].from) }
+    if m.identity { code } else { 0 }
+}
+
+/// Takes the next code of a shown string: the code and how many bytes it was.
+fn CodeMap.take(m: CodeMap, text: [u8], at: u64) -> (u64, u64) {
+    let code: u64 = 0
+    for n in 1..5 {
+        if at + n > text.len() { break }
+        code = (code << 8) | text[at + n - 1].to_u64()
+        for r in m.space {
+            if r.bytes == n && code >= r.from && code <= r.to { return (code, n) }
+        }
+    }
+    // Nothing fits: two bytes, as most such fonts have.
+    let n = least(2, text.len() - at)
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | text[at + i].to_u64() }
+    (v, n)
+}

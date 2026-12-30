@@ -1,0 +1,219 @@
+/// Octropy Design: a canvas of HTML frames, drawn by the system's own webview.
+///
+///   design [file]                open the app, with this canvas or link
+///   design --from <folder> <file>  make a canvas of a folder with HTML files
+///   design mcp                    for agents: passes their lines on to the app that is open
+namespace design.app
+
+priv fn arguments() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    // Those after the program's name.
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        out.push(a.clone())
+        i += 1
+    }
+    out
+}
+
+/// What the command line asks for; the layer of the system is chosen in system.blood.
+fn run() -> u8 needs { Sys, design.host.Host } {
+    std.sys.Process.ignore_sigpipe()
+    let args = arguments()
+    if args.len() > 0 && args[0] == "mcp" { return pass_on() }
+    if args.len() == 3 && args[0] == "--from" { return take_in(args[1], absolute(args[2])) }
+    // A link comes in as octropy-design:…, a canvas as a file.
+    let file: Option<str> = .None
+    let link: Option<str> = .None
+    if args.len() == 1 {
+        if args[0].starts_with("octropy-design:") { link = .Some(args[0].clone()) } else { file = .Some(absolute(args[0])) }
+    }
+    let trying = std.sys.Env.var("DESIGN_TRY")
+    let what: str = link ?? file ?? ""
+    if trying.is_none() && shown_elsewhere(what) { return 0 }
+    design.host.Host.begin(trying.is_some())
+    let app = App.new(move file, move link, move trying)
+    example(app.home)
+    app.connect(false)
+    let listening = try app.listen()
+    if listening is .Err(e) { std.sys.Stdio.eprintln("agents cannot connect: ${e.why}") }
+    let made = std.hot.try_box_new<App>(move app)
+    let .Ok(box) = made else { return 1 }
+    design.host.Host.open_main(NAME, HOME)
+    design.host.Host.run(box)
+    0
+}
+
+priv fn take_in(folder: str, file: str) -> u8 needs { Sys } {
+    let opened = try design.canvas.Canvas.open(file)
+    match move opened {
+        .Ok(canvas) => {
+            let done = try canvas.take_in(folder)
+            canvas.close()
+            if done is .Err(e) {
+                std.sys.Stdio.eprintln("$file: ${e.why}")
+                return 1
+            }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("$file: ${e.why}")
+            1
+        }
+    }
+}
+
+/// The very first time there is an example to look at, which came with the program.
+priv fn example(home: str) needs { Sys } {
+    if there(home) { return }
+    let program = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    make_folder(home) catch { design.canvas.Failed { .. } => return }
+    // Where it is from where the program is: on the Mac, on Linux, on Windows.
+    let places: [str; 3] = ["../Resources/Example.design", "../share/octropy-design/Example.design", "Example.design"]
+    for i in 0..3 {
+        let read = try std.sys.Fs.read(std.path.join(folder_of(program), places[i]))
+        if read is .Ok(b) {
+            write_file(std.path.join(home, "Example.design"), b.clone()) catch { design.canvas.Failed { .. } => () }
+            return
+        }
+    }
+}
+
+// ---- the app that is open already ----
+
+/// Waits until there is something to read, at most so long.
+priv fn readable_within(fd: std.os.Fd, ms: u64) -> bool needs { Sys } {
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = opened else { return false }
+    let found = false
+    let raw = fd.borrow().raw_fd()
+    let added = try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))
+    if added is .Ok(_) {
+        let events: Vec<std.sys.PollEvent> = []
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .Some(ms * 1_000_000))
+        if waited is .Ok(n) { found = n > 0 }
+    }
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    found
+}
+
+/// Is the app open already, then it shows this. Two of them in one file would be one too many.
+priv fn shown_elsewhere(what: str) -> bool needs { Sys, design.host.Host } {
+    let found = knock()
+    match move found {
+        .Some(line) => {
+            let ask = object([("open", text(what))]).encode()
+            let sent = try std.sys.Net.send(line, std.bytes.of_str("$ask\n"))
+            let answered = false
+            if sent is .Ok(_) && readable_within(line, 3000) {
+                let into = std.bytes.Bytes.new()
+                let got = try std.sys.Net.recv_upto(line, mut into, 2)
+                if got is .Ok(n) { answered = n > 0 }
+            }
+            std.sys.Net.close(move line) catch { std.sys.IoError { .. } => () }
+            answered
+        }
+        .None => false
+    }
+}
+
+/// Starts the app, apart from us.
+priv fn start_app() needs { Sys } {
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    // On the Mac the app is a folder around the program.
+    let folder: str = me.clone()
+    for up in 0..4 {
+        if folder.ends_with(".app") { break }
+        folder = folder_of(folder)
+    }
+    if folder.ends_with(".app") {
+        let _ = run_program("/usr/bin/open", ["-g", folder.clone()])
+    } else {
+        let _ = start_apart(me, [])
+    }
+}
+
+priv fn reach() -> Option<std.os.Fd> needs { Sys, design.host.Host } {
+    match move knock() {
+        .Some(line) => return .Some(move line)
+        .None => ()
+    }
+    start_app()
+    let end = std.sys.Clock.now() + 20_000_000_000
+    while std.sys.Clock.now() < end {
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000_000 })
+        match move knock() {
+            .Some(line) => return .Some(move line)
+            .None => ()
+        }
+    }
+    .None
+}
+
+/// `design mcp`: from the agent to the app and back. Opens the app when it is closed.
+priv fn pass_on() -> u8 needs { Sys, design.host.Host } {
+    let found = reach()
+    let .Some(line) = found else {
+        std.sys.Stdio.eprintln("Octropy Design does not answer. Open it and try again.")
+        return 1
+    }
+    let code = carry(line)
+    std.sys.Net.close(move line) catch { std.sys.IoError { .. } => () }
+    code
+}
+
+/// Carries lines both ways until the app hangs up.
+priv fn carry(line: std.os.Fd) -> u8 needs { Sys, design.host.Host } {
+    // What is asked comes on standard input. Windows cannot wait for that beside a socket, so a bridge makes one of it.
+    let asked: i32 = if std.os.target() is .Windows {
+        match move bridged("") {
+            .Some(fd) => std.os.into_raw(move fd)
+            .None => return 1
+        }
+    } else { 0 }
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = opened else { return 1 }
+    let raw = line.borrow().raw_fd()
+    let watching = try {
+        std.sys.Poll.register(mut poller, asked, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let asking = true
+    while watching is .Ok(_) {
+        events.clear()
+        let waited = try std.sys.Poll.wait(mut poller, mut events, .None)
+        if waited is .Err(_) { break }
+        let done = false
+        for e in events {
+            let into = std.bytes.Bytes.new()
+            if e.token.raw == 0 && asking {
+                let got: u64 = if std.os.target() is .Windows {
+                    let fd = std.os.from_raw(asked)
+                    let n = std.sys.Net.recv_upto(fd, mut into, 65536) catch { std.sys.IoError { .. } => 0 }
+                    let _ = std.os.into_raw(move fd)
+                    n
+                } else {
+                    std.sys.Stdio.read_in(mut into) catch { std.sys.IoError { .. } => 0 }
+                }
+                if got == 0 {
+                    asking = false
+                    std.sys.Poll.deregister(mut poller, asked) catch { std.sys.IoError { .. } => () }
+                    std.sys.Net.shutdown_write(line) catch { std.sys.IoError { .. } => () }
+                } else {
+                    std.sys.Net.send(line, into.view_of()) catch { std.sys.IoError { .. } => () }
+                }
+            } else if e.token.raw == 1 {
+                let got = std.sys.Net.recv_upto(line, mut into, 65536) catch { std.sys.IoError { .. } => 0 }
+                if got == 0 {
+                    done = true
+                } else {
+                    std.sys.Stdio.write_out(into.view_of()) catch { std.sys.IoError { .. } => () }
+                }
+            }
+        }
+        if done { break }
+    }
+    std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    0
+}

@@ -1,0 +1,354 @@
+/// The functions of PDF (types 0, 2, 3 and 4): tints and the colours of gradients.
+namespace design.pdf
+
+enum Ps {
+    Num(f64)
+    Op(str)
+    Proc(Vec<Ps>)
+}
+
+enum Func {
+    Sampled { domain: Vec<f64>, range: Vec<f64>, size: Vec<u64>, bits: u64, encode: Vec<f64>, decode: Vec<f64>, data: Vec<u8> }
+    Power { domain: Vec<f64>, range: Vec<f64>, c0: Vec<f64>, c1: Vec<f64>, n: f64 }
+    Stitch { domain: Vec<f64>, range: Vec<f64>, parts: Vec<Func>, bounds: Vec<f64>, encode: Vec<f64> }
+    Program { domain: Vec<f64>, range: Vec<f64>, code: Vec<Ps> }
+    /// One function for each output.
+    Several(Vec<Func>)
+    None
+}
+
+fn read_func(mut s: Src, id: pdf.ObjId, depth: u64) -> Func {
+    if depth > 4 { return .None }
+    let r = s.resolve(id)
+    if s.at(r) is .Array { .. } {
+        let out: Vec<Func> = []
+        for x in s.items(r) {
+            if out.len() < 32 { out.push(read_func(mut s, x, depth + 1)) }
+        }
+        return .Several(out)
+    }
+    let kind = (s.num_of(r, "FunctionType") ?? -1.0)
+    let domain = s.nums_of(r, "Domain")
+    let range = s.nums_of(r, "Range")
+    if kind == 2.0 {
+        let c0 = s.nums_of(r, "C0")
+        let c1 = s.nums_of(r, "C1")
+        if c0.len() == 0 { c0 = [0.0] }
+        if c1.len() == 0 { c1 = [1.0] }
+        return .Power { domain, range, c0, c1, n: s.num_of(r, "N") ?? 1.0 }
+    }
+    if kind == 3.0 {
+        let parts: Vec<Func> = []
+        for x in s.items_of(r, "Functions") {
+            if parts.len() < 64 { parts.push(read_func(mut s, x, depth + 1)) }
+        }
+        let bounds = s.nums_of(r, "Bounds")
+        let encode = s.nums_of(r, "Encode")
+        return .Stitch { domain, range, parts, bounds, encode }
+    }
+    if kind == 0.0 {
+        let size: Vec<u64> = []
+        // A grid with more places than the data could fill is no grid.
+        let places: u64 = 1
+        for v in s.nums_of(r, "Size") {
+            let n = least(small_number(v), 65536)
+            places = least(places * (if n == 0 { 1 } else { n }), 100_000_000)
+            size.push(n)
+        }
+        if places >= 100_000_000 || size.len() > 8 { return .None }
+        let bits = (s.num_of(r, "BitsPerSample") ?? 8.0).to_u64()
+        let encode = s.nums_of(r, "Encode")
+        let decode = s.nums_of(r, "Decode")
+        if decode.len() == 0 { decode = range.clone() }
+        let data = s.stream(r)
+        let .Some(bytes) = data else { return .None }
+        return .Sampled { domain, range, size, bits, encode, decode, data: bytes.clone() }
+    }
+    if kind == 4.0 {
+        let data = s.stream(r)
+        let .Some(bytes) = data else { return .None }
+        let scan = Scan { at: 0 }
+        let code: Vec<Ps> = []
+        // The whole program is in one pair of braces.
+        let first = scan.token(bytes.view_of())
+        if first is .Op(o) && o == "{" { code = read_ps(mut scan, bytes.view_of(), 0) }
+        return .Program { domain, range, code }
+    }
+    .None
+}
+
+fn read_ps(mut scan: Scan, d: [u8], depth: u64) -> Vec<Ps> {
+    let out: Vec<Ps> = []
+    loop {
+        match scan.token(d) {
+            .Eof => break,
+            .Val(v) => {
+                if v is .Num(n) { out.push(.Num(n)) }
+                if v is .Bool(b) { out.push(.Num(if b { 1.0 } else { 0.0 })) }
+            },
+            .Op(o) => {
+                if o == "}" { break }
+                if o == "{" {
+                    if depth < 16 { out.push(.Proc(read_ps(mut scan, d, depth + 1))) }
+                } else {
+                    out.push(.Op(o.clone()))
+                }
+            },
+            _ => (),
+        }
+        if out.len() > 2000 { break }
+    }
+    out
+}
+
+fn clamp_to(v: f64, limits: Vec<f64>, i: u64) -> f64 {
+    if 2 * i + 1 >= limits.len() { return v }
+    let low = limits[2 * i]
+    let high = limits[2 * i + 1]
+    if v < low { low } else if v > high { high } else { v }
+}
+
+fn scaled(x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
+    if a == b { return c }
+    c + (x - a) * (d - c) / (b - a)
+}
+
+fn Func.run(f: Func, input: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    match f {
+        .Several(all) => {
+            for one in all {
+                let v = one.run(input)
+                out.push(if v.len() > 0 { v[0] } else { 0.0 })
+            }
+        },
+        .Power { domain, range, c0, c1, n } => {
+            let x = clamp_to(if input.len() > 0 { input[0] } else { 0.0 }, domain, 0)
+            let t = if n == 1.0 { x } else { std.f64.pow(std.f64.max(x, 0.0), n) }
+            for i in 0..c0.len() {
+                let end = if i < c1.len() { c1[i] } else { 0.0 }
+                out.push(clamp_to(c0[i] + t * (end - c0[i]), range, i))
+            }
+        },
+        .Stitch { domain, range, parts, bounds, encode } => {
+            if parts.len() == 0 { return out }
+            let x = clamp_to(if input.len() > 0 { input[0] } else { 0.0 }, domain, 0)
+            let k: u64 = 0
+            while k < bounds.len() && x >= bounds[k] && k + 1 < parts.len() { k += 1 }
+            let low = if k == 0 { if domain.len() > 0 { domain[0] } else { 0.0 } } else { bounds[k - 1] }
+            let high = if k < bounds.len() { bounds[k] } else if domain.len() > 1 { domain[1] } else { 1.0 }
+            let from: f64 = if 2 * k < encode.len() { encode[2 * k] } else { 0.0 }
+            let to: f64 = if 2 * k + 1 < encode.len() { encode[2 * k + 1] } else { 1.0 }
+            let got = parts[k].run([scaled(x, low, high, from, to)])
+            for i in 0..got.len() { out.push(clamp_to(got[i], range, i)) }
+        },
+        .Sampled { domain, range, size, bits, encode, decode, data } => {
+            let m = size.len()
+            let n = range.len() / 2
+            if m == 0 || m > 8 || n == 0 || n > 32 || bits == 0 || bits > 32 { return out }
+            // Where the input falls in the grid.
+            let base: Vec<u64> = []
+            let part: Vec<f64> = []
+            for i in 0..m {
+                let x = clamp_to(if i < input.len() { input[i] } else { 0.0 }, domain, i)
+                let top = (size[i] - least(size[i], 1)).to_f64()
+                let e0: f64 = if 2 * i < encode.len() { encode[2 * i] } else { 0.0 }
+                let e1: f64 = if 2 * i + 1 < encode.len() { encode[2 * i + 1] } else { top }
+                let a: f64 = if 2 * i < domain.len() { domain[2 * i] } else { 0.0 }
+                let b: f64 = if 2 * i + 1 < domain.len() { domain[2 * i + 1] } else { 1.0 }
+                let e = std.f64.max(0.0, std.f64.min(scaled(x, a, b, e0, e1), top))
+                base.push(e.floor().to_u64())
+                part.push(e - e.floor())
+            }
+            let most: f64 = ((1 << bits) - 1).to_f64()
+            let sums: Vec<f64> = Vec.filled(n, 0.0)
+            let corners: u64 = 1 << m
+            for c in 0..corners {
+                let weight: f64 = 1.0
+                let index: u64 = 0
+                let stride: u64 = 1
+                for i in 0..m {
+                    let up = (c >> i) & 1
+                    weight *= if up == 1 { part[i] } else { 1.0 - part[i] }
+                    let at = base[i] + up
+                    let last = size[i] - least(size[i], 1)
+                    index += least(at, last) * stride
+                    stride *= size[i]
+                }
+                if weight == 0.0 { continue }
+                for j in 0..n {
+                    sums[j] += weight * sample(data, (index * n + j) * bits, bits).to_f64()
+                }
+            }
+            for j in 0..n {
+                let d0: f64 = if 2 * j < decode.len() { decode[2 * j] } else { 0.0 }
+                let d1: f64 = if 2 * j + 1 < decode.len() { decode[2 * j + 1] } else { 1.0 }
+                out.push(clamp_to(scaled(sums[j], 0.0, most, d0, d1), range, j))
+            }
+        },
+        .Program { domain, range, code } => {
+            let stack: Vec<f64> = []
+            for i in 0..input.len() { stack.push(clamp_to(input[i], domain, i)) }
+            let steps: u64 = 0
+            run_ps(code, mut stack, mut steps, 0)
+            let n = range.len() / 2
+            let skip = if stack.len() > n { stack.len() - n } else { 0 }
+            for i in 0..n {
+                let v: f64 = if skip + i < stack.len() { stack[skip + i] } else { 0.0 }
+                out.push(clamp_to(v, range, i))
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// `bits` bits from bit `at`.
+fn sample(data: Vec<u8>, at: u64, bits: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bits {
+        let p = at + i
+        let byte = p / 8
+        let bit: u64 = if byte < data.len() { (data[byte].to_u64() >> (7 - p % 8)) & 1 } else { 0 }
+        v = (v << 1) | bit
+    }
+    v
+}
+
+fn pop_num(mut stack: Vec<f64>) -> f64 {
+    let got = try stack.pop()
+    match got {
+        .Ok(v) => v,
+        .Err(_) => 0.0,
+    }
+}
+
+/// Kept well inside the range, so that no sum with it can overflow.
+fn whole(v: f64) -> i64 {
+    if v > 1.0e15 { 1000000000000000 } else if v < -1.0e15 { -1000000000000000 } else { v.to_i64() }
+}
+
+fn truth(b: bool) -> f64 {
+    if b { 1.0 } else { 0.0 }
+}
+
+fn run_ps(code: Vec<Ps>, mut stack: Vec<f64>, mut steps: u64, depth: u64) {
+    if depth > 16 { return }
+    let held: Vec<Ps> = []
+    for op in code {
+        steps += 1
+        if steps > 20_000 || stack.len() > 200 { return }
+        match op {
+            .Num(n) => stack.push(n),
+            .Proc(p) => held.push(.Proc(p.clone())),
+            .Op(o) => {
+                if o == "if" || o == "ifelse" {
+                    let c = pop_num(mut stack)
+                    let n = held.len()
+                    let want: u64 = if o == "if" { 1 } else { 2 }
+                    if n >= want {
+                        let which = n - want + if o == "ifelse" && c == 0.0 { 1 } else { 0 }
+                        if o == "ifelse" || c != 0.0 {
+                            if held[which] is .Proc(p) { run_ps(p, mut stack, mut steps, depth + 1) }
+                        }
+                    }
+                    held.truncate(0)
+                } else {
+                    ps_op(o, mut stack)
+                }
+            },
+        }
+    }
+}
+
+fn ps_op(o: str, mut stack: Vec<f64>) {
+    let one = o == "abs" || o == "neg" || o == "ceiling" || o == "floor" || o == "round" || o == "truncate" || o == "cvi" || o == "cvr" || o == "sqrt" || o == "sin" || o == "cos" || o == "ln" || o == "log" || o == "not"
+    if one {
+        let a = pop_num(mut stack)
+        stack.push(match o {
+            "abs" => a.abs(),
+            "neg" => -a,
+            "ceiling" => a.ceil(),
+            "floor" => a.floor(),
+            "round" => (a + 0.5).floor(),
+            "truncate" | "cvi" => whole(a).to_f64(),
+            "sqrt" => if a > 0.0 { a.sqrt() } else { 0.0 },
+            "sin" => std.f64.sin(a * 0.017453292519943295),
+            "cos" => std.f64.cos(a * 0.017453292519943295),
+            "ln" => if a > 0.0 { std.f64.ln(a) } else { 0.0 },
+            "log" => if a > 0.0 { std.f64.log10(a) } else { 0.0 },
+            "not" => if a == 0.0 { 1.0 } else if a == 1.0 { 0.0 } else { (-whole(a) - 1).to_f64() },
+            _ => a,
+        })
+        return
+    }
+    match o {
+        "pop" => { let _ = pop_num(mut stack) },
+        "exch" => {
+            let b = pop_num(mut stack)
+            let a = pop_num(mut stack)
+            stack.push(b)
+            stack.push(a)
+        },
+        "dup" => {
+            let a = pop_num(mut stack)
+            stack.push(a)
+            stack.push(a)
+        },
+        "copy" => {
+            let n = pop_num(mut stack).to_u64()
+            if n <= stack.len() && n <= 100 {
+                let from = stack.len() - n
+                for i in 0..n { stack.push(stack[from + i]) }
+            }
+        },
+        "index" => {
+            let n = pop_num(mut stack).to_u64()
+            stack.push(if n < stack.len() { stack[stack.len() - 1 - n] } else { 0.0 })
+        },
+        "roll" => {
+            let j = whole(pop_num(mut stack))
+            let n = pop_num(mut stack).to_u64()
+            if n == 0 || n > stack.len() { return }
+            let from = stack.len() - n
+            let part: Vec<f64> = []
+            for i in 0..n { part.push(stack[from + i]) }
+            let shift = ((j % n.to_i64()) + n.to_i64()).to_u64() % n
+            for i in 0..n { stack[from + (i + shift) % n] = part[i] }
+        },
+        "true" => stack.push(1.0),
+        "false" => stack.push(0.0),
+        _ => {
+            let b = pop_num(mut stack)
+            let a = pop_num(mut stack)
+            stack.push(match o {
+                "add" => a + b,
+                "sub" => a - b,
+                "mul" => a * b,
+                "div" => if b == 0.0 { 0.0 } else { a / b },
+                "idiv" => if whole(b) == 0 { 0.0 } else { (whole(a) / whole(b)).to_f64() },
+                "mod" => if whole(b) == 0 { 0.0 } else { (whole(a) % whole(b)).to_f64() },
+                "exp" => std.f64.pow(a, b),
+                "atan" => {
+                    let d = std.f64.atan2(a, b) * 57.29577951308232
+                    if d < 0.0 { d + 360.0 } else { d }
+                },
+                "eq" => truth(a == b),
+                "ne" => truth(a != b),
+                "gt" => truth(a > b),
+                "ge" => truth(a >= b),
+                "lt" => truth(a < b),
+                "le" => truth(a <= b),
+                "and" => (whole(a) & whole(b)).to_f64(),
+                "or" => (whole(a) | whole(b)).to_f64(),
+                "xor" => (whole(a) ^ whole(b)).to_f64(),
+                "bitshift" => {
+                    let n = whole(b)
+                    let v = whole(a)
+                    if n >= 0 && n < 62 { (v << n).to_f64() } else if n < 0 && n > -62 { (v >> (-n)).to_f64() } else { 0.0 }
+                },
+                _ => 0.0,
+            })
+        },
+    }
+}

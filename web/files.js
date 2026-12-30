@@ -158,6 +158,7 @@ sides()
 
 /** The first thing to see: the canvas the program was asked for, or the list. */
 export async function begin(open_) {
-  if (await open_()) { $('home').hidden = true; if (!tabs.includes(S.path)) tabs.push(S.path); keepTabs(); tell('bars') } else await home()
+  // A file that cannot be opened is said so, and the list stands there instead of nothing.
+  if (await open_().catch(e => notice(e.message, true))) { $('home').hidden = true; if (!tabs.includes(S.path)) tabs.push(S.path); keepTabs(); tell('bars') } else await home()
   if (mac) ask('menus', menuBar())
 }

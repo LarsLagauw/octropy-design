@@ -1,0 +1,333 @@
+/// Agents on this computer, such as Claude Code: they speak MCP. `design mcp` is what they start; it only passes lines on to the
+/// app that is open, over a socket that nothing outside this computer can reach, and with a word that stands in a file only this
+/// person can read. Here the app's side of it: the door and the protocol. What the tools do is in tools.blood.
+namespace design.app
+
+/// What is known of an agent that is connected.
+struct Agent {
+    id: u64
+    name: str
+    doing: str
+    /// Where it works: the canvas, and a frame in it.
+    path: Option<str>
+    frame: str
+    /// When it last did something.
+    when: u64
+}
+
+struct Conn {
+    id: u64
+    sock: Sock
+    /// It said the word.
+    checked: bool
+    /// Pictures it asked for and has not had yet.
+    owed: u64
+    /// It has said all it will.
+    left: bool
+}
+
+struct Draft {
+    canvas: u64
+    frame: str
+    text: str
+}
+
+struct Call {
+    conn: u64
+    /// The number of the question, which goes back with the answer.
+    number: std.json.Value
+    step: Step
+}
+
+pub struct Agents {
+    listener: i32
+    word: str
+    conns: Vec<Conn>
+    last: u64
+    agents: Vec<Agent>
+    drafts: Vec<Draft>
+    /// Tools that wait for a picture.
+    calls: Map<u64, Call>
+    /// The icons, once somebody asked for one.
+    icons: str
+}
+
+fn Agents.new() -> Agents {
+    Agents { listener: -1, word: "", conns: [], last: 0, agents: [], drafts: [], calls: Map.new(), icons: "" }
+}
+
+priv fn door(keep: str) -> str { std.path.join(keep, "agents") }
+
+priv fn loopback(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port)
+}
+
+/// The app opens its door. The word in the file is new every time.
+fn App.listen(mut app: App) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    make_folder(app.keep)?
+    let opened = try std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})
+    let listener = match move opened {
+        .Ok(fd) => fd
+        .Err(e) => fail design.canvas.failed("$e")
+    }
+    let port = std.sys.Net.local_port(listener) catch { std.sys.IoError { .. } => 0 }
+    std.sys.Net.set_nonblocking(listener, true) catch { std.sys.IoError { .. } => () }
+    app.agents.listener = std.os.into_raw(move listener)
+    app.agents.word = random()
+    let file = door(app.keep)
+    std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => () }
+    write_private(file, "$port ${app.agents.word}")?
+    design.host.Host.watch(app.agents.listener, false)
+}
+
+/// Writes a new file that only this person can read.
+priv fn write_private(path: str, words: str) needs { Sys } fails { design.canvas.Failed } {
+    let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)
+    match move opened {
+        .Ok(fd) => {
+            let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(words))
+            std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+            if written is .Err(e) { fail design.canvas.io_failed(e) }
+        }
+        .Err(e) => fail design.canvas.io_failed(e)
+    }
+}
+
+/// Something can be read or written at the door or on a line. False when it is none of ours.
+fn App.agent_ready(mut app: App, fd: i32, write: bool) -> bool needs { Sys, design.host.Host } {
+    if fd == app.agents.listener {
+        app.accept_agents()
+        return true
+    }
+    let found: Option<u64> = .None
+    for i in 0..app.agents.conns.len() { if app.agents.conns[i].sock.fd == fd { found = .Some(app.agents.conns[i].id) } }
+    let .Some(id) = found else { return false }
+    let .Some(i) = app.conn(id) else { return true }
+    if write {
+        let _ = app.agents.conns[i].sock.flush()
+        app.part_with(id)
+        return true
+    }
+    let alive = app.agents.conns[i].sock.fill()
+    app.lines(id)
+    // It has said all it will. What it is still owed goes to it first: a picture takes a moment.
+    if !alive && app.conn(id) is .Some(j) {
+        app.agents.conns[j].left = true
+        design.host.Host.unwatch(app.agents.conns[j].sock.fd, false)
+        app.part_with(id)
+    }
+    true
+}
+
+/// Lets go of one that has left, once it has all it asked for.
+fn App.part_with(mut app: App, id: u64) needs { Sys, design.host.Host } {
+    let .Some(i) = app.conn(id) else { return }
+    if app.agents.conns[i].left && app.agents.conns[i].owed == 0 && app.agents.conns[i].sock.out.len() == 0 { app.hang_up_agent(id) }
+}
+
+fn App.accept_agents(mut app: App) needs { Sys, design.host.Host } {
+    let listener = std.os.from_raw(app.agents.listener)
+    for turn in 0..16 {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Ok(fd) => {
+                app.agents.last += 1
+                app.agents.conns.push(Conn { id: app.agents.last, sock: Sock.new(move fd), checked: false, owed: 0, left: false })
+                // Who says nothing is let go.
+                let tag = app.tag()
+                app.waiting.insert(tag, .Stranger { conn: app.agents.last })
+                design.host.Host.after(5000, tag)
+            }
+            .Err(_) => break
+        }
+    }
+    let _ = std.os.into_raw(move listener)
+}
+
+fn App.conn(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.agents.conns.len() { if app.agents.conns[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn App.stranger(mut app: App, id: u64) needs { Sys, design.host.Host } {
+    let .Some(i) = app.conn(id) else { return }
+    if !app.agents.conns[i].checked { app.hang_up_agent(id) }
+}
+
+fn App.hang_up_agent(mut app: App, id: u64) needs { Sys, design.host.Host } {
+    let .Some(i) = app.conn(id) else { return }
+    app.agents.conns[i].sock.close()
+    let _ = app.agents.conns.remove(i) catch { std.NotFound { .. } => return }
+    let kept: Vec<Agent> = []
+    for a in app.agents.agents { if a.id != id { kept.push(a.clone()) } }
+    app.agents.agents = kept
+    app.show_agents()
+}
+
+/// The whole lines that came in.
+fn App.lines(mut app: App, id: u64) needs { Sys, design.host.Host } {
+    loop {
+        let .Some(i) = app.conn(id) else { return }
+        let have = app.agents.conns[i].sock.have()
+        let end: Option<u64> = .None
+        for n in 0..have {
+            if app.agents.conns[i].sock.byte(n) == '\n' {
+                end = .Some(n)
+                break
+            }
+        }
+        let .Some(n) = end else {
+            // Before the word only a little is listened to.
+            if !app.agents.conns[i].checked && have > 200 { app.hang_up_agent(id) }
+            return
+        }
+        let line = std.text.from_utf8_lossy(app.agents.conns[i].sock.take(0, n))
+        app.agents.conns[i].sock.used(n + 1)
+        if !app.agents.conns[i].checked {
+            if std.text.trim(line) != app.agents.word {
+                app.hang_up_agent(id)
+                return
+            }
+            app.agents.conns[i].checked = true
+            continue
+        }
+        app.line_of(id, line)
+    }
+}
+
+fn App.send_agent(mut app: App, id: u64, line: str) needs { Sys, design.host.Host } {
+    let .Some(i) = app.conn(id) else { return }
+    if !app.agents.conns[i].sock.write(std.bytes.of_str("$line\n")) { app.hang_up_agent(id) }
+}
+
+fn App.line_of(mut app: App, id: u64, line: str) needs { Sys, design.host.Host } {
+    let ask = parsed(line)
+    // The program was started once more, perhaps with a canvas: this one shows it.
+    if maybe_word(ask, "open") is .Some(what) {
+        if what.len() > 0 { app.tell(object([("go to", text(what))])) }
+        design.host.Host.front()
+        app.send_agent(id, "{}")
+        return
+    }
+    let number = at(ask, "id")
+    if number == .Null { return }
+    let method = word(ask, "method")
+    match method {
+        "initialize" => {
+            let params = at(ask, "params")
+            let info = at(params, "clientInfo")
+            let said: str = maybe_word(info, "title") ?? maybe_word(info, "name") ?? "Agent"
+            let known: str = if said == "claude-code" { "Claude Code" } else if said == "codex-mcp-client" { "Codex" } else if said == "cursor-vscode" { "Cursor" } else { said }
+            let name = clean(known)
+            let short: str = if name.len() > 40 { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..40].to_vec()) } else { name }
+            let kept: Vec<Agent> = []
+            for a in app.agents.agents { if a.id != id { kept.push(a.clone()) } }
+            kept.push(Agent { id: id, name: short, doing: "", path: .None, frame: "", when: 0 })
+            app.agents.agents = kept
+            app.show_agents()
+            let guide = own_text("guide.md")
+            let first = std.text.splitn(guide, "\n# ", 2)
+            let start: str = if first.len() > 0 { std.text.join(std.text.splitn(first[0], "# start\n", 2), "") } else { "" }
+            app.reply(id, number, object([
+                ("protocolVersion", text(maybe_word(params, "protocolVersion") ?? "2025-06-18")),
+                ("capabilities", parsed("{\"tools\":{}}")),
+                ("serverInfo", object([("name", text("octropy-design")), ("title", text(NAME)), ("version", text(VERSION))])),
+                ("instructions", text(start)),
+            ]))
+        }
+        "ping" => app.reply(id, number, parsed("{}"))
+        "tools/list" => app.reply(id, number, object([("tools", tool_list())]))
+        "tools/call" => app.call_tool(id, number, at(ask, "params"))
+        _ => {
+            let error = object([("code", std.json.Value.from_i64(-32601)), ("message", text("unknown method"))])
+            app.send_agent(id, object([("jsonrpc", text("2.0")), ("id", number), ("error", error)]).encode())
+        }
+    }
+}
+
+fn App.reply(mut app: App, conn: u64, number: std.json.Value, result: std.json.Value) needs { Sys, design.host.Host } {
+    app.send_agent(conn, object([("jsonrpc", text("2.0")), ("id", number.clone()), ("result", result.clone())]).encode())
+}
+
+priv fn one_piece(words: str) -> std.json.Value { list([object([("type", text("text")), ("text", text(words))])]) }
+
+/// What a tool gave, as MCP wants it: a list of pieces as it is, anything else as text.
+fn App.reply_tool(mut app: App, conn: u64, number: std.json.Value, result: Result<std.json.Value, str>) needs { Sys, design.host.Host } {
+    let out: std.json.Value = match result {
+        .Ok(v) => {
+            let pieces = v.is_array() && v.len() > 0 && at(each(v)[0], "type").is_str()
+            if pieces {
+                object([("content", v.clone())])
+            } else {
+                let words: str = match v.as_str() { .Some(s) => s.clone(), .None => v.encode() }
+                object([("content", one_piece(words))])
+            }
+        }
+        .Err(e) => object([("content", one_piece(e)), ("isError", flag(true))])
+    }
+    app.reply(conn, number, out)
+}
+
+fn App.call_tool(mut app: App, conn: u64, number: std.json.Value, params: std.json.Value) needs { Sys, design.host.Host } {
+    let arguments = at(params, "arguments")
+    let ask: std.json.Value = if arguments.is_object() { arguments } else { parsed("{}") }
+    let name: str = "Agent"
+    for a in app.agents.agents { if a.id == conn { name = a.name.clone() } }
+    let who = Who { conn: conn, number: number.clone(), name: name, ask: ask }
+    let done = try app.tool(who, word(params, "name"))
+    match done {
+        .Ok(out) => match out {
+            .Now { value } => app.reply_tool(conn, number, .Ok(value.clone()))
+            .Later => ()
+        }
+        .Err(e) => app.reply_tool(conn, number, .Err(e.why))
+    }
+}
+
+fn App.show_agents(mut app: App) needs { design.host.Host } {
+    let all: Vec<std.json.Value> = []
+    for a in app.agents.agents {
+        if a.name.len() == 0 { continue }
+        let frame: std.json.Value = if a.path.is_some() { text(a.frame) } else { .Null }
+        all.push(object([("id", count(a.id)), ("name", text(a.name)), ("doing", text(a.doing)), ("path", maybe(a.path)), ("frame", frame), ("when", count(a.when))]))
+    }
+    app.tell(object([("agents", list(all))]))
+}
+
+// ---- `design mcp` ----
+
+/// A line to the app when it is open: its number and the word.
+priv fn knock() -> Option<std.os.Fd> needs { Sys, design.host.Host } {
+    let (_, keep) = folders()
+    let read = try std.sys.Fs.read(door(keep))
+    let .Ok(b) = read else { return .None }
+    let (port, word) = cut(std.text.trim(std.text.from_utf8_lossy(b)), " ")
+    let number: Option<u64> = try std.num.parse_u64(port)
+    let .Some(n) = number else { return .None }
+    if n == 0 || n > 65535 { return .None }
+    call(n.to_u16(), word)
+}
+
+/// A socket to a port of this computer, which begins with the word that the other side waits for.
+priv fn call(port: u16, word: str) -> Option<std.os.Fd> needs { Sys } {
+    let dialled = try std.sys.Net.connect(loopback(port), .None)
+    match move dialled {
+        .Ok(fd) => {
+            let sent = try std.sys.Net.send(fd, std.bytes.of_str("$word\n"))
+            if sent is .Err(_) {
+                std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => () }
+                return .None
+            }
+            .Some(move fd)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// On Windows only: a socket that carries the named pipe at `path`, or with no path standard input (host/windows.c).
+priv fn bridged(path: str) -> Option<std.os.Fd> needs { Sys, design.host.Host } {
+    let word = random()
+    let port = design.host.Host.bridge(path, word)
+    if port == 0 || port > 65535 { return .None }
+    call(port.to_u16(), word)
+}

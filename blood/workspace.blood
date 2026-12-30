@@ -1,0 +1,5 @@
+/// Octropy Design in Blood (https://blood-lang.org) 0.0.28. `canvas` is a canvas and its file, `pdf` reads PDFs, `host` is the window and
+/// everything of the system, `app` the program that joins them. The pages it shows are in ../web.
+Workspace {
+    members: ["canvas", "pdf", "host", "app", "vendor/objc", "vendor/pdf"]
+}

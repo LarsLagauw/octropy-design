@@ -1,0 +1,118 @@
+/// The window, the webview and what else belongs to the system: the one place that differs per system. The program sees only
+/// this: the service `Host`, and what comes back as `Event`s.
+///
+/// How it is used (see blood/app/main.blood): `open_queue` makes the list of events, the program provides a system's layer of
+/// `Host` with it, and `Host.run` never comes back. Whenever something waits, the system calls the program's
+/// `@c_fn("design_pump")` with that list, on the main thread; the program takes what waits with `Host.take`.
+/// The Mac is in mac*.blood (layer `Mac`), Linux in linux.blood and linux.c (layer `Linux`), Windows in windows.blood and
+/// windows.c (layer `Windows`).
+namespace design.host
+
+/// Which of the three webviews: the canvas, the window of a prototype, and the one nobody sees that draws pictures.
+@derive(Copy, Eq, Show)
+pub enum View { Main, Player, Studio }
+
+/// What happened, in the order it happened.
+pub enum Event {
+    /// A page asked for an address of ours. Answer it with `respond`, at once or later.
+    Ask { task: u64, view: View, url: str, key: str, name: str, body: Vec<u8> }
+    /// The page of the studio said something with `window.ipc.postMessage`.
+    Said { text: str }
+    /// A page was loaded.
+    Loaded { view: View, url: str }
+    /// Somebody pressed the close button of a window.
+    Close { view: View }
+    /// A command from the menu bar.
+    Menu { id: str }
+    /// A file or a link was opened in the system.
+    Open { what: str }
+    /// The answer of `choose`.
+    Chosen { tag: u64, paths: Vec<str> }
+    /// The answer of `sample_colour`, as #rrggbb.
+    Colour { tag: u64, hex: Option<str> }
+    /// The answer of `snapshot` and `pdf`.
+    Picture { tag: u64, bytes: Option<Vec<u8>> }
+    /// What a script of `ask_eval` gave, as JSON.
+    Ran { tag: u64, result: str }
+    /// The answer of `after`.
+    Timer { tag: u64 }
+    /// A file number that was `watch`ed can be read (or, watched for writing, written).
+    Ready { fd: i32, write: bool }
+}
+
+/// What the system's window for files is to ask: a name to save under, a folder, or files to open, of these kinds.
+pub struct Choose {
+    pub save: Option<str>
+    pub folder: bool
+    pub kinds: Vec<str>
+}
+
+/// The system, seen from the program. Each system has one layer of it.
+pub service Host {
+    /// Makes the application. `trying`: a test runs, so nothing may come to the front or take the keyboard.
+    fn begin(trying: bool)
+    /// The events and everything else from here on: it never comes back. `app`: what `Host.app` gives in the pump.
+    fn run(app: u64)
+    fn app() -> u64
+    /// What waits, and from now on the next event calls the pump again.
+    fn take() -> Vec<Event>
+    /// The canvas window, its webview, and the page at `url`.
+    fn open_main(name: str, url: str)
+    /// The window of a prototype, or a new page in it when it is there already.
+    fn open_player(name: str, url: str)
+    /// The webview that nobody sees. It is made when it is not there.
+    fn open_studio()
+    fn close(view: View)
+    fn load(view: View, url: str)
+    /// Runs a script in a page.
+    fn eval(view: View, script: str)
+    /// The same, and `Ran` brings what it gave.
+    fn ask_eval(view: View, script: str, tag: u64)
+    fn title(text: str)
+    /// The look somebody chose ("light", "dark" or "system"), and whether that is dark now.
+    fn theme(look: str, dark: bool)
+    /// What the bar at the top of the page asks of its window: "drag", "zoom", "small", or an edge ("n", "se", …).
+    fn window(what: str)
+    fn front()
+    fn fullscreen()
+    /// The menu bar, as the page describes it: `[{ name, items: ["copy", …, { id, name, key }] }]`.
+    fn menus(spec: std.json.Value, name: str, version: str)
+    fn choose(what: Choose, tag: u64)
+    /// The system's own magnifying glass to pick a colour with.
+    fn sample_colour(tag: u64)
+    fn respond(task: u64, status: i64, kind: str, policy: str, body: [u8])
+    /// The size of the studio's page, in points, and how many dots a point is to get in its pictures.
+    fn studio_size(width: f64, height: f64, scale: f64)
+    /// A PNG of a part of the studio's page, `width` dots wide.
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64)
+    /// A PDF of a part of the studio's page. On the Mac a dot of it is a dot of the screen.
+    fn pdf(x: f64, y: f64, w: f64, h: f64, tag: u64)
+    /// `Timer { tag }` after so many milliseconds.
+    fn after(ms: u64, tag: u64)
+    /// `Ready` whenever this file number can be read (or written), until `unwatch`.
+    fn watch(fd: i32, write: bool)
+    fn unwatch(fd: i32, write: bool)
+    /// Into the bin of the system, where it can be taken out again.
+    fn trash(path: str) -> bool
+    /// In the person's own browser.
+    fn open_web(url: str)
+    /// Where documents go, and where a program keeps its own things, under the home folder of the person.
+    fn folders(home: str, name: str) -> (str, str)
+    /// Where the fonts of this computer stand.
+    fn font_folders(home: str) -> Vec<str>
+    /// When a file was made, in seconds since 1970; 0 when the system does not say.
+    fn born(path: str) -> u64
+    /// Calls the program's `@c_fn("design_work")` with `ctx` beside the work, on another thread.
+    fn later(ctx: u64)
+    fn quit()
+    /// Windows alone: whether the pages may reach the internet through our gate.
+    fn outside(may: bool)
+    /// Windows alone: a socket on this computer that carries the named pipe at `path` (with no path: standard input) for
+    /// whoever calls it and begins with `word`. Its port; 0 on the other systems, or when it cannot be had.
+    fn bridge(path: str, word: str) -> u64
+}
+
+/// A text as C wants it.
+priv fn c_of(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => c"" }
+}

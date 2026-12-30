@@ -1,0 +1,276 @@
+/// Changes as bytes: what goes into the file and over to a friend.
+///
+/// Numbers are LEB128, writer names 8 bytes, texts a length and UTF-8. Values are JSON.
+namespace design.canvas
+
+pub struct Bad {}
+
+pub fn put_num(mut out: Vec<u8>, n: u64) {
+    let left = n
+    while left >= 128 {
+        out.push((left & 127).to_u8() | 128)
+        left >>= 7
+    }
+    out.push(left.to_u8())
+}
+
+pub fn get_num(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let n: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= b.len() || shift > 63 { fail Bad {} }
+        let byte = b[at].to_u64()
+        at += 1
+        n |= (byte & 127) << shift
+        if byte < 128 { return n }
+        shift += 7
+    }
+}
+
+pub fn get_fixed(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    if b.len() < 8 || at > b.len() - 8 { fail Bad {} }
+    let n = std.bytes.load_u64_le(b, at)
+    at += 8
+    n
+}
+
+priv fn get_byte(b: [u8], mut at: u64) -> u8 fails { Bad } {
+    if at >= b.len() { fail Bad {} }
+    let x = b[at]
+    at += 1
+    x
+}
+
+priv fn get_len(b: [u8], mut at: u64) -> u64 fails { Bad } {
+    let n = get_num(b, mut at)?
+    if n > b.len() - at { fail Bad {} }
+    n
+}
+
+pub fn put_text(mut out: Vec<u8>, s: str) {
+    put_num(mut out, s.len())
+    out.push_str(s)
+}
+
+pub fn get_text(b: [u8], mut at: u64) -> str fails { Bad } {
+    let n = get_len(b, mut at)?
+    let from = at
+    at += n
+    try { std.text.from_utf8_slice(b[from..from + n])? } catch { _ => fail Bad {} }
+}
+
+priv fn put_bytes(mut out: Vec<u8>, x: [u8]) {
+    put_num(mut out, x.len())
+    out.append_copy(x.to_vec())
+}
+
+priv fn get_bytes(b: [u8], mut at: u64) -> Vec<u8> fails { Bad } {
+    let n = get_len(b, mut at)?
+    let from = at
+    at += n
+    b[from..from + n].to_vec()
+}
+
+priv fn put_id(mut out: Vec<u8>, id: Id) {
+    out.push_u64_le(id.peer)
+    put_num(mut out, id.counter)
+}
+
+priv fn get_id(b: [u8], mut at: u64) -> Id fails { Bad } {
+    let peer = get_fixed(b, mut at)?
+    let counter = get_num(b, mut at)?
+    Id { peer, counter }
+}
+
+priv fn put_place(mut out: Vec<u8>, p: Place) {
+    match p {
+        .Top => out.push(0),
+        .Gone => out.push(1),
+        .In(id) => {
+            out.push(2)
+            put_id(mut out, id)
+        },
+    }
+}
+
+priv fn get_place(b: [u8], mut at: u64) -> Place fails { Bad } {
+    let tag = get_byte(b, mut at)?
+    if tag == 0 { return Place.Top }
+    if tag == 1 { return Place.Gone }
+    if tag != 2 { fail Bad {} }
+    let id = get_id(b, mut at)?
+    .In(id)
+}
+
+priv fn put_op(mut out: Vec<u8>, op: Op) {
+    match op {
+        .Make { up, pos } => {
+            out.push(1)
+            put_place(mut out, up)
+            put_bytes(mut out, pos)
+        },
+        .Move { part, from, to, pos } => {
+            out.push(2)
+            put_id(mut out, part)
+            put_place(mut out, from)
+            put_place(mut out, to)
+            put_bytes(mut out, pos)
+        },
+        .Set { part, key, val } => {
+            out.push(3)
+            put_id(mut out, part)
+            put_text(mut out, key)
+            match val {
+                .Remove => out.push(0),
+                .Json(j) => {
+                    out.push(1)
+                    put_text(mut out, std.json.encode(j))
+                },
+                .NewText => out.push(2),
+                .Text(t) => {
+                    out.push(3)
+                    put_id(mut out, t)
+                },
+            }
+        },
+        .Type { text, after, s } => {
+            out.push(4)
+            put_id(mut out, text)
+            match after {
+                .None => out.push(0),
+                .Some(a) => {
+                    out.push(1)
+                    put_id(mut out, a)
+                },
+            }
+            put_text(mut out, s)
+        },
+        .Mark { text, runs, hidden } => {
+            out.push(5)
+            put_id(mut out, text)
+            out.push(if hidden { 1 } else { 0 })
+            put_num(mut out, runs.len())
+            for r in runs {
+                put_id(mut out, r.id)
+                put_num(mut out, r.len)
+            }
+        },
+    }
+}
+
+priv fn get_op(b: [u8], mut at: u64) -> Op fails { Bad } {
+    let tag = get_byte(b, mut at)?
+    if tag == 1 {
+        let up = get_place(b, mut at)?
+        let pos = get_bytes(b, mut at)?
+        return Op.Make { up, pos }
+    }
+    if tag == 2 {
+        let part = get_id(b, mut at)?
+        let from = get_place(b, mut at)?
+        let to = get_place(b, mut at)?
+        let pos = get_bytes(b, mut at)?
+        return Op.Move { part, from, to, pos }
+    }
+    if tag == 3 {
+        let part = get_id(b, mut at)?
+        let key = get_text(b, mut at)?
+        let what = get_byte(b, mut at)?
+        let val: Write = if what == 0 {
+            Write.Remove
+        } else if what == 1 {
+            let json = get_text(b, mut at)?
+            let v = try { std.json.Value.parse(json)? } catch { _ => fail Bad {} }
+            Write.Json(move v)
+        } else if what == 2 {
+            Write.NewText
+        } else if what == 3 {
+            let t = get_id(b, mut at)?
+            Write.Text(t)
+        } else {
+            fail Bad {}
+        }
+        return Op.Set { part, key, val }
+    }
+    if tag == 4 {
+        let text = get_id(b, mut at)?
+        let has = get_byte(b, mut at)?
+        let after: Option<Id> = if has == 0 {
+            .None
+        } else {
+            let a = get_id(b, mut at)?
+            .Some(a)
+        }
+        let s = get_text(b, mut at)?
+        return Op.Type { text, after, s }
+    }
+    if tag != 5 { fail Bad {} }
+    let text = get_id(b, mut at)?
+    let h = get_byte(b, mut at)?
+    let n = get_len(b, mut at)?
+    let runs: Vec<Run> = []
+    for _ in 0..n {
+        let id = get_id(b, mut at)?
+        let len = get_num(b, mut at)?
+        runs.push(Run { id, len })
+    }
+    Op.Mark { text, runs, hidden: h != 0 }
+}
+
+pub fn put_change(mut out: Vec<u8>, c: Change) {
+    out.push_u64_le(c.peer)
+    put_num(mut out, c.start)
+    put_num(mut out, c.lamport)
+    put_num(mut out, c.time)
+    put_text(mut out, c.who)
+    put_num(mut out, c.deps.len())
+    for d in c.deps { put_id(mut out, d) }
+    put_num(mut out, c.ops.len())
+    for i in 0..c.ops.len() { put_op(mut out, c.ops[i]) }
+}
+
+priv fn get_change(b: [u8], mut at: u64) -> Change fails { Bad } {
+    let peer = get_fixed(b, mut at)?
+    let start = get_num(b, mut at)?
+    let lamport = get_num(b, mut at)?
+    let time = get_num(b, mut at)?
+    let who = get_text(b, mut at)?
+    let many = get_len(b, mut at)?
+    let deps: Vec<Id> = []
+    for _ in 0..many {
+        let d = get_id(b, mut at)?
+        deps.push(d)
+    }
+    let count = get_len(b, mut at)?
+    let ops: Vec<Op> = []
+    let len: u64 = 0
+    for _ in 0..count {
+        let op = get_op(b, mut at)?
+        len += op.len()
+        ops.push(op)
+    }
+    // Numbers this high are no real ones; sums with them could overflow.
+    if start > 1_000_000_000_000 || lamport > 1_000_000_000_000 { fail Bad {} }
+    Change { peer, start, len, lamport, time, who, deps, ops, back: [] }
+}
+
+/// The heading of a blob of changes, with the version of this layout.
+priv const BLOB: str = "DC1"
+
+pub fn blob_head(mut out: Vec<u8>, count: u64) {
+    out.push_str(BLOB)
+    put_num(mut out, count)
+}
+
+pub fn decode_changes(b: [u8]) -> Vec<Change> fails { Bad } {
+    if b.len() < 3 || b[0] != 'D' || b[1] != 'C' || b[2] != '1' { fail Bad {} }
+    let at: u64 = 3
+    let n = get_len(b, mut at)?
+    let out: Vec<Change> = []
+    for _ in 0..n {
+        let c = get_change(b, mut at)?
+        out.push(c)
+    }
+    if at != b.len() { fail Bad {} }
+    out
+}

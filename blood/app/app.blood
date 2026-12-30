@@ -1,0 +1,244 @@
+/// The program: the open canvases and what happens to them. Everything runs on one thread, an event at a time (turn.blood);
+/// what takes a while (a picture, a panel of the system) comes back later as an event.
+namespace design.app
+
+pub const NAME: str = "Octropy Design"
+pub const VERSION: str = "0.3.0"
+/// Our own pages.
+priv const HOME: str = if std.os.target() is .Windows { "http://design.localhost/" } else { "design://localhost/" }
+
+/// All of the system that the program uses, besides `design.host.Host`.
+priv layer Sys = { std.sys.Host, Own }
+
+/// One canvas that is open. `number` is how the page knows it; `sent` how far it was on the disk and on its way to friends.
+struct Open {
+    number: u64
+    canvas: design.canvas.Canvas
+    sent: u64
+}
+
+/// What an answer of the system is for.
+enum Waiting {
+    Choose { task: u64, save: bool }
+    Colour { task: u64 }
+    Quit
+    Line
+    Patience { job: u64 }
+    Idle { job: u64 }
+    /// An agent's line that has not said the word yet.
+    Stranger { conn: u64 }
+}
+
+pub struct App {
+    canvases: Vec<Open>
+    numbers: u64
+    /// Only our own page knows it, and has to say it when it asks for something. A frame cannot read it.
+    key: str
+    started: u64
+    /// The canvas to begin with; without one there is a list.
+    first: Option<str>
+    /// Where the canvases stand when nobody says otherwise.
+    home: str
+    /// Where the program keeps its own things: those stay on this computer.
+    keep: str
+    me: str
+    /// The canvas that is open in front.
+    front: Option<u64>
+    /// Where files may be written: only what was chosen in the system's own window.
+    chosen: Vec<str>
+    shares: Shares
+    /// Only there once somebody wants to work together.
+    hub: Option<Hub>
+    agents: Agents
+    studio: Studio
+    waiting: Map<u64, Waiting>
+    /// When the next look after the line with Octropy is under way.
+    line_due: u64
+    /// Numbers for timers, panels and pictures.
+    last: u64
+    /// `DESIGN_TRY` names a script that runs once everything is drawn: a test. The window then stays behind everything else.
+    trying: Option<str>
+    ready: bool
+    /// A link or file that came before the page was there.
+    link: Option<str>
+    /// In a test of the program itself: what would be said to the page and sent to friends is kept instead.
+    testing: bool
+    said: Vec<str>
+    mail: Vec<Letter>
+}
+
+/// Where the canvases and our own things stand. `DESIGN_HOME` moves both, for tests.
+priv fn folders() -> (str, str) needs { Sys, design.host.Host } {
+    match std.sys.Env.var("DESIGN_HOME") {
+        .Some(d) => (d.clone(), std.path.join(d, ".own"))
+        .None => design.host.Host.folders(std.sys.Env.var("HOME") ?? "", NAME)
+    }
+}
+
+priv fn random() -> str needs { Sys } {
+    let bytes = std.sys.Random.bytes(16) catch { std.os.Errno { .. } => [] }
+    let out: str = std.enc.hex_str(bytes)
+    out
+}
+
+fn App.new(move first: Option<str>, move link: Option<str>, move trying: Option<str>) -> App needs { Sys, design.host.Host } {
+    let (home, keep) = folders()
+    App.in_folders(home, keep, move first, move link, move trying)
+}
+
+/// The app whose canvases are in `home` and whose own things are in `keep`.
+fn App.in_folders(home: str, keep: str, move first: Option<str>, move link: Option<str>, move trying: Option<str>) -> App needs { Sys, design.host.Host } {
+    let shares = Shares.load(std.path.join(keep, "together.json"))
+    App {
+        canvases: [], numbers: 0, key: random(), started: std.sys.Clock.now(), first: first, home: home.clone(), keep: keep.clone(),
+        me: std.sys.Env.var("USER") ?? "Me", front: .None, chosen: [], shares: shares, hub: .None, agents: Agents.new(),
+        studio: Studio.new(), waiting: Map.new(), line_due: 0, last: 0, trying: trying, ready: false, link: link, testing: false, said: [], mail: [],
+    }
+}
+
+fn App.tag(mut app: App) -> u64 {
+    app.last += 1
+    app.last
+}
+
+/// A line for who tests.
+fn App.line(app: App, line: str) needs { Sys } {
+    if app.trying is .Some(_) { std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => () } }
+}
+
+/// A message for the page.
+fn App.tell(mut app: App, message: std.json.Value) needs { design.host.Host } {
+    // The canvas writes a picture as "asset:<hash>"; the page gets the address it is shown from.
+    let words = shown(message.encode())
+    if app.testing {
+        app.said.push(words)
+    } else {
+        design.host.Host.eval(.Main, "heard($words)")
+    }
+}
+
+fn App.notice(mut app: App, words: str) needs { design.host.Host } {
+    app.tell(object([("notice", text(words))]))
+}
+
+// ---- open canvases ----
+
+fn App.place(app: App, number: u64) -> Option<u64> {
+    for i in 0..app.canvases.len() {
+        if app.canvases[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+/// Where the canvas of this number stands in the list.
+fn App.at(app: App, number: u64) -> u64 fails { design.canvas.Failed } {
+    app.place(number) ?? fail design.canvas.failed("that canvas is not open")
+}
+
+priv fn absolute(path: str) -> str needs { Sys } {
+    if whole_path(path) { return path.clone() }
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
+    std.path.join(here, path)
+}
+
+/// Whether a path says where it is from the root. This and the two below read paths as the system writes them, Windows' too;
+/// `std.path` by itself reads only "/".
+priv fn whole_path(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+priv fn folder_of(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "/" }
+}
+
+priv fn leaf_of(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) catch { std.NotFound { .. } => "" }
+}
+
+/// "Plan.design" as ("Plan", ".design").
+priv fn split_name(name: str) -> (str, str) {
+    let dot: Result<u64, std.NotFound> = try std.text.rfind(name, ".")
+    match dot {
+        .Ok(i) => (part(name, 0, i), part(name, i, name.len()))
+        .Err(_) => (name.clone(), "")
+    }
+}
+
+priv fn there(path: str) -> bool needs { Sys } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn make_folder(path: str) needs { Sys } fails { design.canvas.Failed } {
+    std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => fail design.canvas.failed("$path cannot be made") }
+}
+
+/// Its number, when it is open.
+fn App.find(app: App, path: str) -> Option<u64> {
+    for o in app.canvases {
+        if o.canvas.path == path { return .Some(o.number) }
+    }
+    .None
+}
+
+/// Opens a canvas, or finds the one that is open already: one file never stands open twice.
+fn App.open(mut app: App, path: str) -> u64 needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let path = absolute(path)
+    if app.find(path) is .Some(c) { return c }
+    make_folder(folder_of(path))?
+    let canvas = design.canvas.Canvas.open(path)?
+    let held = try canvas.hold()
+    if held is .Err(e) {
+        canvas.close()
+        fail design.canvas.failed(e.why)
+    }
+    canvas.call_me(app.me)
+    app.moved(canvas)
+    app.numbers += 1
+    let sent = canvas.written()
+    app.canvases.push(Open { number: app.numbers, canvas: move canvas, sent: sent })
+    app.numbers
+}
+
+fn App.shut(mut app: App, number: u64) needs { Sys } {
+    let .Some(i) = app.place(number) else { return }
+    app.canvases[i].canvas.close()
+    let _ = app.canvases.remove(i) catch { std.NotFound { .. } => return }
+}
+
+/// After every event: what changed gets to the disk, and to who shares it.
+fn App.settle(mut app: App) needs { Sys, design.host.Host } {
+    for i in 0..app.canvases.len() {
+        let written = app.canvases[i].canvas.written()
+        if written == app.canvases[i].sent { continue }
+        app.canvases[i].sent = written
+        // Making certain that something is on the disk takes a while, so that happens beside the work.
+        design.host.Host.later(std.hot.box_new_shared(app.canvases[i].canvas.path.clone()))
+        app.flow(i)
+    }
+}
+
+/// Where the small picture of a canvas is kept, for the list.
+fn App.picture(app: App, canvas: str) -> str {
+    let sum: Vec<u8> = Vec.filled(32, 0)
+    std.crypto.sha256_into(std.bytes.of_str(canvas), mut sum.items.slice_mut(0, 32))
+    let name: str = std.enc.hex_str(sum[0..16])
+    std.path.join(std.path.join(app.keep, "pictures"), "$name.png")
+}
+
+/// A name in this folder that nothing has yet.
+priv fn free(folder: str, name: str) -> str needs { Sys } {
+    let kept: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let bad = c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if kept.len() == 0 && c == '.' { continue }
+        kept.push(if bad { '-' } else { c })
+    }
+    let clean: str = std.text.from_utf8_lossy(kept)
+    let (stem, end) = split_name(clean)
+    let stem: str = if stem.trim().len() == 0 { "Untitled" } else { std.text.trim(stem) }
+    let n: u64 = 1
+    loop {
+        let path = std.path.join(folder, if n == 1 { "$stem$end" } else { "$stem $n$end" })
+        if !there(path) { return path }
+        n += 1
+    }
+}

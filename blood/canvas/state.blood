@@ -1,0 +1,513 @@
+/// The tree of parts as the operations so far make it, and how each operation is taken back again.
+///
+/// Every part has a place (a parent and a position among its siblings) and a small table of values. Text that two
+/// can write in is kept letter by letter. Nothing here decides between writers: operations are always applied in
+/// one order (see doc.blood), so what comes last wins, the same everywhere.
+namespace design.canvas
+
+/// Where a part stands: at the top, nowhere (its making was undone), or in another part.
+@derive(Copy, Eq)
+pub enum Place {
+    Top,
+    Gone,
+    In(Id),
+}
+
+/// A value of a part.
+pub enum Val {
+    Json(std.json.Value),
+    /// Text kept letter by letter, named after the operation that began it.
+    Text(Id),
+}
+
+/// What an operation writes into a value.
+pub enum Write {
+    Remove,
+    Json(std.json.Value),
+    NewText,
+    Text(Id),
+}
+
+/// Letters `id`, `id + 1`, … : `len` of them.
+@derive(Copy)
+pub struct Run {
+    pub id: Id
+    pub len: u64
+}
+
+/// One small change. Its name is the writer and how many that writer made before.
+pub enum Op {
+    /// A new part, named after this operation.
+    Make { up: Place, pos: Vec<u8> },
+    Move { part: Id, from: Place, to: Place, pos: Vec<u8> },
+    Set { part: Id, key: str, val: Write },
+    /// Letters after another letter (`.None`: at the start). Each takes a number of its own.
+    Type { text: Id, after: Option<Id>, s: str },
+    /// Takes letters away, or brings them back.
+    Mark { text: Id, runs: Vec<Run>, hidden: bool },
+}
+
+/// How many numbers it takes.
+pub fn Op.len(op: Op) -> u64 {
+    match op {
+        .Type { text: _, after: _, s } => chars_of(s),
+        _ => 1,
+    }
+}
+
+pub fn chars_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+pub struct Entry {
+    pub val: Option<Val>
+    /// The operation that wrote it.
+    pub by: Id
+}
+
+pub struct Part {
+    pub id: Id
+    /// Index of the parent in `parts`.
+    pub up: u64
+    pub pos: Vec<u8>
+    /// The operation that placed it here.
+    pub moved: Id
+    /// Children, by (pos, moved).
+    pub kids: Vec<u64>
+    /// Sorted.
+    pub keys: Vec<str>
+    pub vals: Vec<Entry>
+}
+
+pub struct Letter {
+    pub id: Id
+    pub ch: u32
+    pub hidden: bool
+    pub by: Id
+}
+
+pub struct Text {
+    pub id: Id
+    pub part: Id
+    pub key: str
+    pub letters: Vec<Letter>
+}
+
+/// A letter as it was before it was marked.
+@derive(Copy)
+pub struct Was {
+    pub id: Id
+    pub hidden: bool
+    pub by: Id
+}
+
+/// What applying an operation replaced, so that it can be taken back exactly.
+pub enum Back {
+    Skipped,
+    Made(Id),
+    Moved { part: Id, from: Place, pos: Vec<u8>, moved: Id },
+    Wrote { part: Id, key: str, old: Option<Entry>, text: bool },
+    Typed { text: Id, first: Id, len: u64 },
+    Marked { text: Id, old: Vec<Was> },
+}
+
+/// Where a part was.
+pub struct Spot {
+    pub place: Place
+    pub pos: Vec<u8>
+}
+
+/// What has changed since the screen was last told: what things were before.
+pub struct Saw {
+    /// `.None`: it was not there.
+    pub places: Map<Id, Option<Spot>>
+    pub values: Map<Id, Map<str, str>>
+}
+
+pub fn Saw.new() -> Saw {
+    Saw { places: Map.new(), values: Map.new() }
+}
+
+pub const TOP: u64 = 0
+pub const GONE: u64 = 1
+
+pub struct State {
+    /// 0 is the top of the tree, 1 holds what was undone.
+    pub parts: Vec<Part>
+    pub at: Map<Id, u64>
+    pub texts: Vec<Text>
+    pub text_at: Map<Id, u64>
+    pub saw: Saw
+    /// Nobody is to be told what changes: while a file is read or an old version rebuilt.
+    pub quiet: bool
+}
+
+priv fn part(id: Id, up: u64, move pos: Vec<u8>) -> Part {
+    Part { id, up, pos, moved: id, kids: [], keys: [], vals: [] }
+}
+
+pub fn State.new() -> State {
+    let parts: Vec<Part> = []
+    parts.push(part(Id { peer: 0, counter: 0 }, TOP, []))
+    parts.push(part(Id { peer: 0, counter: 1 }, TOP, []))
+    State { parts, at: Map.new(), texts: [], text_at: Map.new(), saw: Saw.new(), quiet: false }
+}
+
+pub fn State.find(s: State, id: Id) -> Option<u64> {
+    s.at.get_cloned(id)
+}
+
+pub fn State.place(s: State, i: u64) -> Place {
+    let up = s.parts[i].up
+    if up == TOP { .Top } else if up == GONE { .Gone } else { .In(s.parts[up].id) }
+}
+
+pub fn State.holder(s: State, place: Place) -> Option<u64> {
+    match place {
+        .Top => .Some(TOP),
+        .Gone => .Some(GONE),
+        .In(id) => s.find(id),
+    }
+}
+
+/// Positions among siblings are compared byte by byte.
+pub fn compare(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn State.after(s: State, a: u64, b: u64) -> bool {
+    match compare(s.parts[a].pos, s.parts[b].pos) {
+        .Greater => true,
+        .Less => false,
+        .Equal => {
+            let x = s.parts[a].moved
+            let y = s.parts[b].moved
+            x.peer > y.peer || (x.peer == y.peer && x.counter > y.counter)
+        },
+    }
+}
+
+/// Puts a part among the children of its parent.
+priv fn State.link(mut s: State, i: u64) {
+    let up = s.parts[i].up
+    let n = s.parts[up].kids.len()
+    let k = n
+    while k > 0 {
+        let other = s.parts[up].kids[k - 1]
+        if !s.after(other, i) { break }
+        k -= 1
+    }
+    if k == n {
+        s.parts[up].kids.push(i)
+    } else {
+        try { s.parts[up].kids.insert(k, i)? } catch { _ => () }
+    }
+}
+
+priv fn State.unlink(mut s: State, i: u64) {
+    let up = s.parts[i].up
+    let n = s.parts[up].kids.len()
+    for j in 0..n {
+        let k = n - 1 - j
+        if s.parts[up].kids[k] == i {
+            let _ = s.parts[up].kids.try_remove(k)
+            return
+        }
+    }
+}
+
+/// Whether part `i` is `above` or stands in it.
+pub fn State.within(s: State, i: u64, above: u64) -> bool {
+    let at = i
+    loop {
+        if at == above { return true }
+        if at == TOP || at == GONE { return false }
+        at = s.parts[at].up
+    }
+}
+
+priv fn State.note_place(mut s: State, i: u64) {
+    let id = s.parts[i].id
+    if s.quiet || s.saw.places.contains(id) { return }
+    let spot = Spot { place: s.place(i), pos: s.parts[i].pos.clone() }
+    s.saw.places.insert(id, .Some(spot))
+}
+
+/// The value as one text to compare by.
+pub fn State.shown(s: State, val: Option<Val>) -> str {
+    match val {
+        .None => "",
+        .Some(v) => match v {
+            .Json(j) => {
+                let out = "j"
+                out.push(std.json.encode(j))
+                out
+            },
+            .Text(t) => {
+                let out = "t"
+                out.push(s.letters(t))
+                out
+            },
+        },
+    }
+}
+
+pub fn State.entry_at(s: State, i: u64, key: str) -> Option<u64> {
+    for k in 0..s.parts[i].keys.len() {
+        if s.parts[i].keys[k] == key { return .Some(k) }
+    }
+    .None
+}
+
+pub fn State.value_shown(s: State, i: u64, key: str) -> str {
+    let found = s.entry_at(i, key)
+    let .Some(k) = found else { return "" }
+    match s.parts[i].vals[k].val {
+        .None => "",
+        .Some(v) => match v {
+            .Json(j) => {
+                let out = "j"
+                out.push(std.json.encode(j))
+                out
+            },
+            .Text(t) => {
+                let out = "t"
+                out.push(s.letters(t))
+                out
+            },
+        },
+    }
+}
+
+priv fn State.note_value(mut s: State, i: u64, key: str) {
+    if s.quiet { return }
+    let id = s.parts[i].id
+    if !s.saw.values.contains(id) { s.saw.values.insert(id, Map.new()) }
+    let j = s.saw.values.index_of_opt(id) ?? 0
+    let done: Option<view Map<str, str>> = s.saw.values.get_view(id)
+    if done is .Some(m) && m.contains_str(key) { return }
+    let before = s.value_shown(i, key)
+    s.saw.values.with_value_mut(j) { m => m.insert(key.clone(), before.clone()) }
+}
+
+/// The text's visible letters.
+pub fn State.letters(s: State, text: Id) -> str {
+    let found: Option<u64> = s.text_at.get_cloned(text)
+    let .Some(t) = found else { return "" }
+    let out = ""
+    for i in 0..s.texts[t].letters.len() {
+        if !s.texts[t].letters[i].hidden {
+            std.text.push_scalar(mut out, s.texts[t].letters[i].ch)
+        }
+    }
+    out
+}
+
+priv fn State.letter_at(s: State, t: u64, id: Id) -> Option<u64> {
+    let n = s.texts[t].letters.len()
+    // Typing goes on at the end most of the time.
+    for j in 0..n {
+        let i = n - 1 - j
+        if s.texts[t].letters[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn in_runs(runs: Vec<Run>, id: Id) -> bool {
+    for r in runs {
+        if r.id.peer == id.peer && id.counter >= r.id.counter && id.counter - r.id.counter < r.len { return true }
+    }
+    false
+}
+
+priv fn State.note_text(mut s: State, t: u64) {
+    let part = s.texts[t].part
+    let found = s.find(part)
+    let .Some(i) = found else { return }
+    let key = s.texts[t].key.clone()
+    s.note_value(i, key)
+}
+
+/// Does one operation, named `id`. What refers to something that is not there does nothing.
+pub fn State.apply(mut s: State, id: Id, op: Op) -> Back {
+    match op {
+        .Make { up, pos } => {
+            if s.at.contains(id) { return .Skipped }
+            let into = s.holder(up) ?? GONE
+            let n = s.parts.len()
+            if !s.quiet && !s.saw.places.contains(id) { s.saw.places.insert(id, .None) }
+            s.parts.push(part(id, into, pos.clone()))
+            s.at.insert(id, n)
+            s.link(n)
+            .Made(id)
+        },
+        .Move { part, from: _, to, pos } => {
+            let found = s.find(part)
+            let .Some(i) = found else { return .Skipped }
+            let holder = s.holder(to)
+            let .Some(d) = holder else { return .Skipped }
+            // A part cannot come to stand in itself.
+            if d != TOP && d != GONE && s.within(d, i) { return .Skipped }
+            s.note_place(i)
+            let back: Back = .Moved { part, from: s.place(i), pos: s.parts[i].pos.clone(), moved: s.parts[i].moved }
+            s.unlink(i)
+            s.parts[i].up = d
+            s.parts[i].pos = pos.clone()
+            s.parts[i].moved = id
+            s.link(i)
+            back
+        },
+        .Set { part, key, val } => {
+            let found = s.find(part)
+            let .Some(i) = found else { return .Skipped }
+            s.note_value(i, key)
+            let fresh = false
+            let new: Option<Val> = match val {
+                .Remove => .None,
+                .Json(j) => .Some(.Json(j.clone())),
+                .NewText => {
+                    fresh = true
+                    s.text_at.insert(id, s.texts.len())
+                    s.texts.push(Text { id, part, key: key.clone(), letters: [] })
+                    .Some(.Text(id))
+                },
+                .Text(t) => .Some(.Text(t)),
+            }
+            let entry = Entry { val: new, by: id }
+            let had = s.entry_at(i, key)
+            if had is .Some(k) {
+                let old = std.mem.replace(mut s.parts[i].vals[k], move entry)
+                return .Wrote { part, key: key.clone(), old: .Some(old), text: fresh }
+            }
+            let k: u64 = 0
+            while k < s.parts[i].keys.len() && compare(std.bytes.of_str(s.parts[i].keys[k]), std.bytes.of_str(key)) is .Less { k += 1 }
+            if k == s.parts[i].keys.len() {
+                s.parts[i].keys.push(key.clone())
+                s.parts[i].vals.push(entry)
+            } else {
+                try { s.parts[i].keys.insert(k, key.clone())? } catch { _ => () }
+                try { s.parts[i].vals.insert(k, move entry)? } catch { _ => () }
+            }
+            .Wrote { part, key: key.clone(), old: .None, text: fresh }
+        },
+        .Type { text, after, s: typed } => {
+            let found: Option<u64> = s.text_at.get_cloned(text)
+            let .Some(t) = found else { return .Skipped }
+            let at: u64 = 0
+            if after is .Some(a) {
+                let left = s.letter_at(t, a)
+                let .Some(l) = left else { return .Skipped }
+                at = l + 1
+            }
+            s.note_text(t)
+            let k: u64 = 0
+            for c in typed.chars() {
+                let ch: u32 = c
+                let lid = Id { peer: id.peer, counter: id.counter + k }
+                let letter = Letter { id: lid, ch, hidden: false, by: lid }
+                if at + k == s.texts[t].letters.len() {
+                    s.texts[t].letters.push(letter)
+                } else {
+                    try { s.texts[t].letters.insert(at + k, move letter)? } catch { _ => () }
+                }
+                k += 1
+            }
+            .Typed { text, first: id, len: k }
+        },
+        .Mark { text, runs, hidden } => {
+            let found: Option<u64> = s.text_at.get_cloned(text)
+            let .Some(t) = found else { return .Skipped }
+            s.note_text(t)
+            let old: Vec<Was> = []
+            for i in 0..s.texts[t].letters.len() {
+                let lid = s.texts[t].letters[i].id
+                if in_runs(runs, lid) {
+                    old.push(Was { id: lid, hidden: s.texts[t].letters[i].hidden, by: s.texts[t].letters[i].by })
+                    s.texts[t].letters[i].hidden = hidden
+                    s.texts[t].letters[i].by = id
+                }
+            }
+            .Marked { text, old }
+        },
+    }
+}
+
+/// Takes back what `apply` did. Only in the reverse order of applying.
+pub fn State.revert(mut s: State, back: Back) {
+    match back {
+        .Skipped => (),
+        .Made(id) => {
+            let found = s.find(id)
+            let .Some(i) = found else { return }
+            s.note_place(i)
+            s.unlink(i)
+            let _ = try s.parts.pop()
+            let _ = s.at.remove(id)
+        },
+        .Moved { part, from, pos, moved } => {
+            let found = s.find(part)
+            let .Some(i) = found else { return }
+            s.note_place(i)
+            s.unlink(i)
+            s.parts[i].up = s.holder(from) ?? GONE
+            s.parts[i].pos = pos.clone()
+            s.parts[i].moved = moved
+            s.link(i)
+        },
+        .Wrote { part, key, old, text } => {
+            let found = s.find(part)
+            let .Some(i) = found else { return }
+            s.note_value(i, key)
+            let had = s.entry_at(i, key)
+            let .Some(k) = had else { return }
+            if text {
+                if s.parts[i].vals[k].val is .Some(v) && v is .Text(t) {
+                    let _ = s.text_at.remove(t)
+                    let _ = try s.texts.pop()
+                }
+            }
+            match old {
+                .Some(e) => s.parts[i].vals[k] = e.clone(),
+                .None => {
+                    let _ = s.parts[i].keys.try_remove(k)
+                    let _ = s.parts[i].vals.try_remove(k)
+                },
+            }
+        },
+        .Typed { text, first, len } => {
+            let found: Option<u64> = s.text_at.get_cloned(text)
+            let .Some(t) = found else { return }
+            s.note_text(t)
+            let i: u64 = 0
+            while i < s.texts[t].letters.len() {
+                let lid = s.texts[t].letters[i].id
+                if lid.peer == first.peer && lid.counter >= first.counter && lid.counter - first.counter < len {
+                    let _ = s.texts[t].letters.try_remove(i)
+                } else {
+                    i += 1
+                }
+            }
+        },
+        .Marked { text, old } => {
+            let found: Option<u64> = s.text_at.get_cloned(text)
+            let .Some(t) = found else { return }
+            s.note_text(t)
+            for w in old {
+                let at = s.letter_at(t, w.id)
+                if at is .Some(i) {
+                    s.texts[t].letters[i].hidden = w.hidden
+                    s.texts[t].letters[i].by = w.by
+                }
+            }
+        },
+    }
+}

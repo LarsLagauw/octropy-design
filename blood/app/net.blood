@@ -1,0 +1,1096 @@
+/// Together: the people you design with, and bytes straight from computer to computer. Octropy does the connecting; it is a
+/// program of its own, and this file talks to it over its two local sockets. What the bytes mean is not decided here. See
+/// docs/together.md.
+///
+/// The hub knows everything about the line. Nothing here waits: what Octropy says comes as `Ready` on a socket, what there is
+/// to say about it is put in `events`, and `wake_at` says when it wants to be looked after again.
+namespace design.app
+
+priv const APP: str = "com.octropy.port.design"
+/// What two copies of Design speak with each other.
+priv const CANVAS: str = "octropy-design/1"
+/// Octropy's own, for asking to be added. It takes the question in even when Design is closed.
+priv const BELL: str = "synomy/bell/1"
+/// Every app has its own codes, and they look the same. With another start, a code of another app is refused instead of
+/// leading nowhere.
+priv const CODE: str = "DESIGN1-"
+/// The largest message.
+priv const MOST: u64 = 64 << 20
+priv const CHUNK: u64 = 64 << 10
+/// How much may be under way on one stream before the other side has taken it in, and in what steps that is reported.
+priv const ROOM: u64 = 4194306
+priv const STEP: u64 = 256 << 10
+
+priv const SOON: u64 = 2_000_000_000
+priv const LATE: u64 = 300_000_000_000
+
+priv const CTL: u8 = 1
+priv const BYTES: u8 = 3
+priv const BLIP: u8 = 4
+priv const CREDIT: u8 = 5
+priv const END: u8 = 6
+
+@derive(Eq)
+struct Me {
+    id: str
+    name: str
+    code: str
+}
+
+/// `online`: they have Design open and the line is there. `asked`: they have not said yes yet.
+@derive(Eq)
+struct Friend {
+    id: str
+    name: str
+    online: bool
+    asked: bool
+}
+
+@derive(Eq)
+struct Ask {
+    id: str
+    name: str
+}
+
+@derive(Eq)
+struct State {
+    /// `missing`: not installed. `off`: not running, `wake` starts it. `starting`. `ready`. `old`: too old to work with.
+    octropy: str
+    /// Nobody, until `wake` was called once on this computer.
+    me: Option<Me>
+    friends: Vec<Friend>
+    /// Who wants to be added.
+    asks: Vec<Ask>
+    problem: Option<str>
+}
+
+enum NetEvent {
+    Changed { state: State }
+    Came { from: str, bytes: Vec<u8> }
+    Blip { from: str, bytes: Vec<u8> }
+    /// The line broke. What was sent over it may not have arrived.
+    Gone { friend: str }
+}
+
+struct Person {
+    id: str
+    name: str
+    asked: bool
+    /// Our question reached them.
+    arrived: bool
+    /// When to call them, and how long to wait after the next time that fails.
+    due: u64
+    wait: u64
+    busy: bool
+    queue: Vec<Vec<u8>>
+}
+
+enum Wait {
+    Register
+    Knock { friend: str }
+    /// Who, whether to their bell, and the first thing to say.
+    Call { friend: str, bell: bool, first: Vec<u8> }
+    Stream { cid: u64 }
+}
+
+/// A connection with one stream on it, both ways. A message is its length in four bytes and then itself.
+struct Link {
+    cid: u64
+    friend: str
+    bell: bool
+    ours: bool
+    since: u64
+    lane: Option<u64>
+    /// They said who they are, so it is really Design at the other end.
+    up: bool
+    out: Vec<Vec<u8>>
+    /// How much of the first of those is gone already.
+    gone: u64
+    room: u64
+    buf: Vec<u8>
+    owed: u64
+}
+
+struct Hub {
+    data: str
+    /// The socket for requests, and the one for what has to be quick: streams and blips. None, one or both.
+    line: Vec<Sock>
+    /// 0: no line. 1 and 2: greeting on the first and the second socket. 3: up.
+    stage: u8
+    ready: std.json.Value
+    version: [u64; 3]
+    retry: u64
+    wait: u64
+    octropy: str
+    woken: u64
+    wanted: bool
+    id: str
+    code: str
+    profile: std.json.Value
+    people: Vec<Person>
+    asks: Vec<Ask>
+    problem: Option<str>
+    links: Vec<Link>
+    /// The two sockets are read apart, so the first bytes of a stream can be here before the word that there is a stream.
+    early: Vec<(u64, Vec<u8>)>
+    /// Requests whose answer matters, by number.
+    waiting: Map<u64, Wait>
+    last: u64
+    state: State
+    events: Vec<NetEvent>
+}
+
+priv fn be4(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(((n >> 24) & 255).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+    out
+}
+
+priv fn from_be4(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+}
+
+priv fn now() -> u64 needs { Sys } { std.sys.Clock.now() }
+
+/// A piece is its length in four bytes, its kind, its lane in four, and what it says. How long it says it is, when that can be.
+priv fn piece_size(b: [u8]) -> Option<u64> {
+    let size = from_be4(b, 0)
+    if size < 5 || size > (4 << 20) + 64 { return .None }
+    .Some(size)
+}
+
+// ---- where Octropy is ----
+
+/// Where Octropy keeps its things for this person.
+priv fn octropy_home() -> str needs { Sys } {
+    match std.os.target() {
+        .Windows => std.path.join(std.sys.Env.var("LOCALAPPDATA") ?? "", "Octropy")
+        .MacOs => std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/Octropy")
+        _ => {
+            let base: str = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/share")
+            std.path.join(base, "octropy")
+        }
+    }
+}
+
+priv fn node_name() -> str {
+    match std.os.target() {
+        .MacOs => "Octropy.app"
+        .Windows => "octropy-node.exe"
+        _ => "octropy-node"
+    }
+}
+
+/// A file's JSON; `Null` when there is no such file or something else is in it.
+priv fn json_file(path: str) -> std.json.Value needs { Sys } {
+    let read = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(b) => parsed_bytes(b)
+        .Err(_) => .Null
+    }
+}
+
+priv fn installed(data: str) -> Option<str> needs { Sys } {
+    let node = std.path.join(data, "node")
+    let newest: str = ""
+    let read = try std.sys.Fs.read(std.path.join(node, "current.txt"))
+    if read is .Ok(b) { newest = std.text.trim(std.text.from_utf8_lossy(b)) }
+    if newest.len() > 0 && there(std.path.join(node, newest)) { return .Some(std.path.join(node, newest)) }
+    let plain = std.path.join(node, node_name())
+    if there(plain) { return .Some(plain) }
+    .None
+}
+
+/// The Octropy that came in the same installer, unchanged, with a `version.json` beside it. There is none in a build of your
+/// own.
+priv fn brought() -> Option<str> needs { Sys } {
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let real = std.sys.Fs.resolve(me) catch { std.sys.IoError { .. } => "" }
+    if real.len() == 0 { return .None }
+    let beside: str = match std.os.target() {
+        .MacOs => "../Resources/octropy"
+        .Windows => "octropy"
+        _ => "../lib/octropy-design/octropy"
+    }
+    let from = std.path.normalize(std.path.join(folder_of(real), beside))
+    if there(std.path.join(from, node_name())) { .Some(from) } else { .None }
+}
+
+/// "0.1.35" as three numbers; what is not there counts as nought.
+priv fn numbers(version: std.json.Value) -> [u64; 3] {
+    let parts = std.text.split(version.as_str() ?? "", ".")
+    let out: [u64; 3] = [0, 0, 0]
+    for i in 0..3 {
+        if i < parts.len() {
+            let n: Option<u64> = try std.num.parse_u64(parts[i])
+            out[i] = n ?? 0
+        }
+    }
+    out
+}
+
+priv fn older(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0..3 {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+/// The version that `version.json` of a folder says.
+priv fn version_in(folder: str) -> [u64; 3] needs { Sys } { numbers(at(json_file(std.path.join(folder, "version.json")), "version")) }
+
+priv fn run_program(program: str, args: Vec<str>) -> bool needs { Sys } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let ran = try std.sys.Process.run_status(cmd)
+    match ran {
+        .Ok(out) => out.status is .Code { code } && code == 0
+        .Err(_) => false
+    }
+}
+
+/// Starts a program that goes on by itself, tied to none of our files and not waited for.
+priv fn start_apart(program: str, args: Vec<str>) -> bool needs { Sys } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let started = try std.sys.spawn_io(cmd, options)
+    match move started {
+        .Ok(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => true
+                .Err(e) => {
+                    // It could not be let go of: then it is not kept at all.
+                    let std.sys.IoDetachError { child: left, error: _ } = move e
+                    std.sys.IoChild.abort(move left)
+                    false
+                }
+            }
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn clear(path: str) needs { Sys } {
+    std.sys.Fs.remove_tree(path) catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn move_to(from: str, to: str) -> bool needs { Sys } {
+    let done = try std.sys.Fs.rename(from, to)
+    done is .Ok(_)
+}
+
+/// Puts it where all apps of this person share one, unless there is one that is as new. Apps take turns with `install.lock`.
+/// One that is in use can be moved aside but not always thrown away; the next time does that.
+priv fn install(data: str, from: str) -> bool needs { Sys } {
+    let node = std.path.join(data, "node")
+    let made = try std.sys.Fs.make_dir_all(node)
+    if made is .Err(_) { return false }
+    let turn = try std.sys.Fs.open(std.path.join(node, "install.lock"), .ReadWriteCreate)
+    let .Ok(lock) = turn else { return false }
+    let held = try std.sys.Fs.lock(lock, .Exclusive)
+    let done = held is .Ok(_) && install_locked(data, node, from)
+    std.sys.Fs.close(move lock) catch { std.sys.IoError { .. } => () }
+    done
+}
+
+priv fn install_locked(data: str, node: str, from: str) -> bool needs { Sys } {
+    if installed(data).is_some() && !older(version_in(node), version_in(from)) { return true }
+    let new = std.path.join(node, "coming")
+    let place = std.path.join(node, node_name())
+    let old = std.path.join(node, if std.os.target() == .Windows { "octropy-node.prev.exe" } else { "going" })
+    clear(new)
+    // With who may run them. Windows has one file and no such thing.
+    if std.os.target() is .Windows {
+        let copied = try std.sys.Fs.copy_file(std.path.join(from, node_name()), new.clone())
+        if copied is .Err(_) { return false }
+    } else if !run_program("cp", ["-Rp", std.path.join(from, node_name()), new.clone()]) {
+        return false
+    }
+    // A downloaded app's files carry the Mac's mark of a download, and cp takes it along; the Mac does not let an Octropy with it
+    // start. This is the one that came inside the app, which was allowed: its copy goes without the mark, as it did in 0.2.0.
+    if std.os.target() is .MacOs { let _ = run_program("/usr/bin/xattr", ["-dr", "com.apple.quarantine", new.clone()]) }
+    clear(old)
+    let _ = move_to(place, old)
+    if !move_to(new, place) {
+        let _ = move_to(old, place)
+        return false
+    }
+    clear(old)
+    let about = try std.sys.Fs.read(std.path.join(from, "version.json"))
+    if about is .Ok(b) { write_file(std.path.join(node, "version.json"), b.clone()) catch { design.canvas.Failed { .. } => () } }
+    if there(std.path.join(node, "current.txt")) { write_file(std.path.join(node, "current.txt"), std.bytes.of_str(node_name())) catch { design.canvas.Failed { .. } => () } }
+    true
+}
+
+// ---- codes and names ----
+
+/// Somebody is known by the start of the hash of their key, and only they can answer with that key.
+priv fn id_of(key: [u8]) -> str {
+    let sum: Vec<u8> = Vec.filled(32, 0)
+    std.crypto.sha256_into(key, mut sum.items.slice_mut(0, 32))
+    let out: str = std.enc.hex_str(sum[0..8])
+    out
+}
+
+/// A name from outside: short, and without signs that turn the text around it upside down.
+priv fn clean(name: str) -> str {
+    let out = ""
+    let taken: u64 = 0
+    for code: u32 in name.chars() {
+        if code < 32 || code >= 127 && code < 160 || code >= 0x202A && code <= 0x202E || code >= 0x2066 && code <= 0x2069 { continue }
+        if taken == 64 { break }
+        std.text.push_scalar(mut out, code)
+        taken += 1
+    }
+    std.text.trim(out)
+}
+
+priv fn web_base64(t: str) -> Vec<u8> {
+    let plain = std.text.join(std.text.split(std.text.join(std.text.split(t, "-"), "+"), "_"), "/")
+    design.canvas.base64(plain) ?? []
+}
+
+/// A code is the person's key and name, a dot, and the two keys of their Design. Gives the id, and them as Octropy writes a
+/// friend down.
+priv fn read_code(code: str) -> Option<(str, std.json.Value)> {
+    let tight = std.text.join(std.text.split_whitespace(code), "")
+    if !tight.starts_with(CODE) { return .None }
+    let (first, second) = cut(tight[CODE.len()..], ".")
+    let person = web_base64(first)
+    let keys = web_base64(second)
+    if person.len() < 32 || keys.len() != 64 { return .None }
+    let id = id_of(keys[0..32])
+    let friend = object([
+        ("id", text(id)), ("name", text(clean(std.text.from_utf8_lossy(person[32..].to_vec())))),
+        ("sign", text(design.canvas.to_base64(keys[0..32]))), ("agree", text(design.canvas.to_base64(keys[32..64]))),
+        ("person", text(design.canvas.to_base64(person[0..32]))),
+        // It wants a date and nobody looks at it.
+        ("requested", flag(true)), ("addedAt", text("2026-01-01T00:00:00Z")),
+    ])
+    .Some((id, friend))
+}
+
+fn State.page(s: State) -> std.json.Value {
+    let friends: Vec<std.json.Value> = []
+    for f in s.friends { friends.push(object([("id", text(f.id)), ("name", text(f.name)), ("online", flag(f.online)), ("asked", flag(f.asked))])) }
+    let asks: Vec<std.json.Value> = []
+    for a in s.asks { asks.push(object([("id", text(a.id)), ("name", text(a.name))])) }
+    let me: std.json.Value = match s.me {
+        .Some(m) => object([("id", text(m.id)), ("name", text(m.name)), ("code", text(m.code))])
+        .None => .Null
+    }
+    object([("octropy", text(s.octropy)), ("problem", maybe(s.problem)), ("me", me), ("friends", list(friends)), ("asks", list(asks))])
+}
+
+// ---- the hub ----
+
+/// `DESIGN_OCTROPY` names another folder than Octropy's own, for tests.
+fn Hub.new() -> Hub needs { Sys } { Hub.at(std.sys.Env.var("DESIGN_OCTROPY") ?? octropy_home()) }
+
+fn Hub.at(data: str) -> Hub needs { Sys } {
+    let name: str = std.sys.Env.var(if std.os.target() == .Windows { "USERNAME" } else { "USER" }) ?? ""
+    Hub {
+        data: data.clone(), line: [], stage: 0, ready: .Null, version: [0, 0, 0], retry: 0, wait: 0, octropy: "missing", woken: 0, wanted: false,
+        id: "", code: "", profile: object([("display_name", text(name))]), people: [], asks: [], problem: .None, links: [], early: [],
+        waiting: Map.new(), last: 2, state: State { octropy: "missing", me: .None, friends: [], asks: [], problem: .None }, events: [],
+    }
+}
+
+fn Hub.name(h: Hub) -> str { word(h.profile, "display_name") }
+
+fn Hub.person(h: Hub, id: str) -> Option<u64> {
+    for i in 0..h.people.len() { if h.people[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Hub.link(h: Hub, cid: u64) -> Option<u64> {
+    for i in 0..h.links.len() { if h.links[i].cid == cid { return .Some(i) } }
+    .None
+}
+
+fn Hub.has_asked(h: Hub, id: str) -> bool {
+    for a in h.asks { if a.id == id { return true } }
+    false
+}
+
+/// Any line with somebody, also one to their bell.
+fn Hub.has_link(h: Hub, friend: str) -> bool {
+    for l in h.links { if l.friend == friend { return true } }
+    false
+}
+
+/// The line with a friend, up or on its way.
+fn Hub.with_friend(h: Hub, friend: str) -> Option<u64> {
+    for i in 0..h.links.len() { if !h.links[i].bell && h.links[i].friend == friend { return .Some(i) } }
+    .None
+}
+
+fn Hub.on_lane(h: Hub, lane: u64) -> Option<u64> {
+    for i in 0..h.links.len() { if h.links[i].lane == .Some(lane) { return .Some(h.links[i].cid) } }
+    .None
+}
+
+/// Writes one piece to Octropy. If that fails the reading side notices too, and says so.
+fn Hub.put(mut h: Hub, socket: u64, kind: u8, lane: u64, body: [u8]) needs { Sys, design.host.Host } {
+    if socket >= h.line.len() { return }
+    let piece = be4(body.len() + 5)
+    piece.push(kind)
+    piece.append_copy(be4(lane))
+    piece.append_copy(body.to_vec())
+    let _ = h.line[socket].write(piece)
+}
+
+fn Hub.ask(mut h: Hub, pairs: Vec<(str, std.json.Value)>) needs { Sys, design.host.Host } {
+    h.last += 1
+    let all: Vec<(str, std.json.Value)> = pairs.clone()
+    all.push(("id", count(h.last)))
+    h.put(0, CTL, 0, std.bytes.of_str(object(all).encode()))
+}
+
+fn Hub.ask_for(mut h: Hub, pairs: Vec<(str, std.json.Value)>, move wait: Wait) needs { Sys, design.host.Host } {
+    h.waiting.insert(h.last + 1, wait)
+    h.ask(pairs)
+}
+
+/// Tells what changed, if anything did.
+fn Hub.show(mut h: Hub) {
+    let friends: Vec<Friend> = []
+    for p in h.people {
+        let online = match h.with_friend(p.id) { .Some(i) => h.links[i].up, .None => false }
+        friends.push(Friend { id: p.id.clone(), name: p.name.clone(), online: online, asked: p.asked })
+    }
+    let me: Option<Me> = if h.code.len() > 0 { .Some(Me { id: h.id.clone(), name: h.name(), code: h.code.clone() }) } else { .None }
+    let new = State { octropy: h.octropy.clone(), me: me, friends: friends, asks: h.asks.clone(), problem: h.problem.clone() }
+    if new != h.state {
+        h.state = new.clone()
+        h.events.push(.Changed { state: new })
+    }
+}
+
+// Octropy itself: finding it, starting it, losing it.
+
+/// Octropy listens on the system's own kind of socket. On Windows that is a named pipe, which a bridge of ours carries.
+priv fn local_dial(path: str) -> Option<std.os.Fd> needs { Sys, design.host.Host } {
+    if std.os.target() is .Windows { return bridged(path) }
+    let dialled = try std.sys.Unix.connect(path)
+    match move dialled {
+        .Ok(fd) => .Some(move fd)
+        .Err(_) => .None
+    }
+}
+
+fn Hub.drop_line(mut h: Hub) needs { Sys, design.host.Host } {
+    for i in 0..h.line.len() { h.line[i].close() }
+    h.line = []
+    h.stage = 0
+}
+
+fn Hub.open_socket(mut h: Hub, which: str, attach: std.json.Value) -> bool needs { Sys, design.host.Host } {
+    let path = maybe_word(h.ready, which) ?? return false
+    match move local_dial(path) {
+        .Some(fd) => h.line.push(Sock.new(move fd))
+        .None => return false
+    }
+    let app = object([("id", text(APP)), ("version", text(VERSION)), ("build", count(1))])
+    let pairs: Vec<(str, std.json.Value)> = [("t", text("hello")), ("id", count(1)), ("proto", text("octropy-local/1")), ("api", list([count(2), count(2)])), ("token", text("")), ("conn", text(which)), ("app", app)]
+    if attach != .Null { pairs.push(("attach", attach.clone())) }
+    h.put(h.line.len() - 1, CTL, 0, std.bytes.of_str(object(pairs).encode()))
+    true
+}
+
+/// What there is to say when the line cannot be had.
+fn Hub.not_there(mut h: Hub, why: str) needs { Sys, design.host.Host } {
+    h.drop_line()
+    h.octropy = if why == "old" { "old" } else if h.woken > 0 && now() - h.woken < SOON * 10 { "starting" } else if installed(h.data).is_some() { "off" } else if brought().is_some() { "brought" } else { "missing" }
+    h.wait = std.num.max(std.num.min(h.wait * 2, 60_000_000_000), 250_000_000)
+    h.retry = now() + h.wait
+    h.show()
+}
+
+/// Without Octropy this is one small file that is not there, looked at ever less often, down to once a minute.
+fn Hub.attach(mut h: Hub) needs { Sys, design.host.Host } {
+    h.ready = json_file(std.path.join(h.data, "run/ready.json"))
+    if !h.open_socket("ctl", .Null) {
+        h.not_there("gone")
+        return
+    }
+    h.stage = 1
+    // An Octropy that hangs is given up after a while.
+    h.retry = now() + SOON * 2
+}
+
+fn Hub.launch(h: Hub) -> bool needs { Sys } {
+    let .Some(program) = installed(h.data) else { return false }
+    // So that it belongs to nobody and stays when Design quits: on the Mac by the system, elsewhere in a session of its own.
+    if std.os.target() == .MacOs { return run_program("/usr/bin/open", ["-g", "-n", "-a", program.clone(), "--args", "--daemon", "--data", h.data.clone()]) }
+    start_apart(program, ["--daemon", "--data", h.data.clone()])
+}
+
+/// Octropy stopped, perhaps only to start again as a newer one. All lines are gone with it.
+fn Hub.lost(mut h: Hub) needs { Sys, design.host.Host } {
+    h.drop_line()
+    h.octropy = "starting"
+    h.woken = now()
+    h.retry = now()
+    h.wait = 0
+    let cids: Vec<u64> = []
+    for l in h.links { cids.push(l.cid) }
+    for cid in cids { h.hang_up(cid) }
+    let ids: Vec<str> = []
+    for p in h.people { ids.push(p.id.clone()) }
+    for id in ids { h.missed(id) }
+    for i in 0..h.people.len() {
+        h.people[i].due = now()
+        h.people[i].wait = 0
+    }
+    h.waiting = Map.new()
+    h.early = []
+    h.show()
+}
+
+/// Gives the person's name and keys, and makes them if there are none yet.
+fn Hub.know_me(mut h: Hub) needs { Sys, design.host.Host } {
+    // Octropy 0.1.35 lets others reach the first app on a computer only by what was claimed with this, and each claim takes
+    // the place of the one before it, whoever made that. So all that the apps here registered is claimed again, ours and theirs.
+    let all: Vec<std.json.Value> = []
+    for a in things(json_file(std.path.join(h.data, "state/registry.json")), "apps") {
+        for x in things(a, "alpns") { all.push(x.clone()) }
+        for x in things(a, "callAlpns") { all.push(x.clone()) }
+    }
+    if !all.is_empty() { h.ask([("t", text("alpns.claim")), ("alpns", list(all))]) }
+    h.ask([("t", text("people.init")), ("profile", h.profile.clone())])
+}
+
+fn Hub.register(mut h: Hub) needs { Sys, design.host.Host } {
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    h.ask_for([
+        ("t", text("app.register")), ("appId", text(APP)), ("developer", text("com.octropy.port")), ("container", text("design")),
+        ("displayName", text(NAME)), ("appVersion", text(VERSION)), ("bundlePath", text(me)), ("alpns", list([text(CANVAS), text(BELL)])),
+    ], .Register)
+}
+
+// ---- what the person does ----
+
+/// The person wants to work together: starts Octropy if it is not running, makes their code the first time, and looks who is
+/// there now. Before the first time nobody hears of them. With `set_up`, the Octropy that came with Design may be put on this
+/// computer: only after somebody said yes to that.
+fn Hub.wake(mut h: Hub, set_up: bool) needs { Sys, design.host.Host } {
+    h.wanted = true
+    h.problem = .None
+    for i in 0..h.people.len() {
+        h.people[i].due = now()
+        h.people[i].wait = 0
+    }
+    if h.stage == 3 {
+        h.know_me()
+    } else if h.stage == 0 {
+        h.wait = 0
+        h.attach()
+        let own_place = h.data == octropy_home()
+        if own_place && (h.octropy == "off" || h.octropy == "brought" && set_up) {
+            if brought() is .Some(from) {
+                if !install(h.data, from) {
+                    h.problem = .Some("Octropy could not be put on this computer.")
+                } else if h.octropy == "brought" {
+                    h.octropy = "off"
+                }
+            }
+        }
+        if h.octropy == "off" && own_place && h.launch() {
+            h.octropy = "starting"
+            h.woken = now()
+        }
+    }
+    h.show()
+}
+
+/// Asks somebody to be added, by their code, and goes on trying until that reached them.
+fn Hub.add(mut h: Hub, code: str) needs { Sys, design.host.Host } {
+    h.problem = .None
+    match read_code(code) {
+        .None => h.problem = .Some("That is not a code of Octropy Design. Those begin with $CODE.")
+        .Some((id, friend)) => {
+            if id == h.id {
+                h.problem = .Some("That is your own code.")
+            } else if h.has_asked(id) {
+                h.answer(id, true)
+            } else {
+                match h.person(id) {
+                    // Once more: also to somebody who may have said no.
+                    .Some(i) => {
+                        h.people[i].arrived = false
+                        h.people[i].due = now()
+                    }
+                    .None => h.ask([("t", text("people.friends.upsert")), ("friend", friend.clone())])
+                }
+            }
+        }
+    }
+    h.show()
+}
+
+/// Who is told yes hears it from our call, which comes at once or when both have Design open.
+fn Hub.answer(mut h: Hub, id: str, yes_: bool) needs { Sys, design.host.Host } {
+    h.ask([("t", text("people.knock.resolve")), ("knockId", text(id)), ("accept", flag(yes_))])
+}
+
+fn Hub.remove(mut h: Hub, friend: str) needs { Sys, design.host.Host } {
+    h.ask([("t", text("people.friends.remove")), ("friendId", text(friend))])
+}
+
+fn Hub.rename(mut h: Hub, name: str) needs { Sys, design.host.Host } {
+    h.profile = object([("display_name", text(clean(name)))])
+    if h.id.len() > 0 {
+        h.ask([("t", text("people.profile.set")), ("profile", h.profile.clone())])
+        h.ask([("t", text("people.code.mine"))])
+    }
+    h.show()
+}
+
+/// In order and whole, up to `MOST` bytes. Calls them first if there is no line; `Gone` if that fails.
+fn Hub.send(mut h: Hub, friend: str, move bytes: Vec<u8>) needs { Sys, design.host.Host } {
+    if bytes.len() > MOST {
+        h.problem = .Some("That is too much to send at once: 64 MB is the most.")
+        h.show()
+        return
+    }
+    if h.with_friend(friend) is .Some(i) && h.links[i].up {
+        h.links[i].out.push(be4(bytes.len()))
+        h.links[i].out.push(bytes)
+        h.pump(h.links[i].cid)
+        return
+    }
+    if h.person(friend) is .Some(i) && h.stage == 3 {
+        h.people[i].queue.push(bytes)
+        h.people[i].due = now()
+    } else {
+        h.events.push(.Gone { friend: friend.clone() })
+    }
+}
+
+/// At most about 1,100 bytes, only to who is online, and it may get lost: for pointers.
+fn Hub.blip(mut h: Hub, friend: str, move bytes: Vec<u8>) needs { Sys, design.host.Host } {
+    if h.with_friend(friend) is .Some(i) && h.links[i].up && bytes.len() < 1500 {
+        h.put(1, BLIP, h.links[i].cid, bytes)
+    }
+}
+
+// ---- what Octropy says ----
+
+/// Something can be read or written on one of the two sockets. False when it is not one of ours.
+fn Hub.socket_ready(mut h: Hub, fd: i32, write: bool) -> bool needs { Sys, design.host.Host } {
+    let which: Option<u64> = .None
+    for i in 0..h.line.len() { if h.line[i].fd == fd { which = .Some(i) } }
+    let .Some(i) = which else { return false }
+    if write {
+        let _ = h.line[i].flush()
+        return true
+    }
+    let alive = h.line[i].fill()
+    // What came in is taken apart, piece by piece.
+    loop {
+        if i >= h.line.len() || h.line[i].fd != fd { break }
+        let have = h.line[i].have()
+        if have < 4 { break }
+        let size = piece_size(h.line[i].take(0, 4)) ?? {
+            h.broke()
+            return true
+        }
+        if have < 4 + size { break }
+        let head = h.line[i].take(4, 9)
+        let body = h.line[i].take(9, 4 + size)
+        h.line[i].used(4 + size)
+        h.piece(head[0], from_be4(head, 1), move body)
+    }
+    if !alive && i < h.line.len() && h.line[i].fd == fd { h.broke() }
+    h.show()
+    true
+}
+
+fn Hub.broke(mut h: Hub) needs { Sys, design.host.Host } {
+    if h.stage == 3 { h.lost() } else { h.not_there("gone") }
+}
+
+fn Hub.piece(mut h: Hub, kind: u8, lane: u64, move body: Vec<u8>) needs { Sys, design.host.Host } {
+    if h.stage < 3 {
+        h.greeted(parsed_bytes(body))
+        return
+    }
+    if kind == CTL {
+        h.said(parsed_bytes(body))
+    } else if kind == BYTES {
+        h.bytes(lane, move body)
+    } else if kind == BLIP {
+        if h.link(lane) is .Some(i) && h.links[i].up {
+            h.events.push(.Blip { from: h.links[i].friend.clone(), bytes: body })
+        }
+    } else if kind == CREDIT {
+        if h.on_lane(lane) is .Some(cid) && body.len() == 4 {
+            if h.link(cid) is .Some(i) { h.links[i].room += from_be4(body, 0) }
+            h.pump(cid)
+        }
+    } else if kind == END {
+        let kept: Vec<(u64, Vec<u8>)> = []
+        for e in h.early { if e.0 != lane { kept.push((e.0, e.1.clone())) } }
+        h.early = kept
+        if h.on_lane(lane) is .Some(cid) { h.hang_up(cid) }
+    }
+}
+
+fn Hub.greeted(mut h: Hub, answer: std.json.Value) needs { Sys, design.host.Host } {
+    if word(answer, "t") != "welcome" {
+        h.not_there("old")
+        return
+    }
+    if h.stage == 1 {
+        h.version = numbers(at(at(answer, "node"), "version"))
+        if !h.open_socket("rt", at(answer, "attach")) {
+            h.not_there("gone")
+            return
+        }
+        h.stage = 2
+        return
+    }
+    // From this version on every app has an address of its own, so that it can be found beside the others.
+    let oldest: [u64; 3] = [0, 1, 35]
+    if older(h.version, oldest) {
+        h.not_there("old")
+        return
+    }
+    h.stage = 3
+    h.octropy = "ready"
+    h.wait = 0
+    h.register()
+}
+
+fn Hub.said(mut h: Hub, v: std.json.Value) needs { Sys, design.host.Host } {
+    let wait: Option<Wait> = match whole(v, "id") { .Some(id) => h.waiting.remove(id), .None => .None }
+    let cid = whole(v, "cid") ?? 0
+    let lane = whole(v, "lane") ?? 0
+    let t = word(v, "t")
+    match t {
+        "app.registered" => if h.wanted || yes(v, "hasIdentity") { h.know_me() }
+        "people.state" => {
+            h.id = word(at(v, "device"), "id")
+            h.changed_people(v, true)
+            h.ask([("t", text("people.code.mine"))])
+            h.ask([("t", text("app.ready"))])
+        }
+        "people.changed" => h.changed_people(v, false)
+        "people.code.is" => {
+            let code = word(v, "code")
+            h.code = if code.starts_with("SYN1-") { "$CODE${code[5..]}" } else { code }
+        }
+        "people.knock.signed" => {
+            if wait is .Some(w) && w is .Knock { friend } {
+                let first = object([("t", text("knock")), ("knock", at(v, "knock"))]).encode()
+                h.call(friend, true, std.bytes.of_str(first))
+            }
+        }
+        "conn.opened" => {
+            if wait is .Some(w) && w is .Call { friend, bell, first } {
+                if h.joined(cid, friend, bell, true, first.clone()) {
+                    h.ask_for([("t", text("stream.open")), ("cid", count(cid)), ("uni", flag(false))], .Stream { cid: cid })
+                }
+            }
+        }
+        "stream.opened" => {
+            if wait is .Some(w) && w is .Stream { cid: of } { h.streams(of, lane) }
+        }
+        // Octropy lets everybody through who has the address. Here it stops, unless they are on the list.
+        "conn.in" => {
+            let from = word(v, "from")
+            if word(v, "alpn") == CANVAS && from.len() > 0 {
+                let _ = h.joined(cid, from, false, false, std.bytes.of_str(h.name()))
+            } else {
+                h.close_conn(cid)
+            }
+        }
+        // One stream, opened by who called. Anything else is not Design.
+        "stream.in" => match h.link(cid) {
+            .Some(i) => if !h.links[i].ours && h.links[i].lane.is_none() && !yes(v, "uni") { h.streams(cid, lane) } else { h.hang_up(cid) }
+            .None => h.hang_up(cid)
+        }
+        "conn.closed" => h.hang_up(cid)
+        "error" | "conn.failed" => match wait {
+            .Some(w) => match w {
+                .Register => h.problem = .Some("Octropy does not let Design in: ${maybe_word(v, "detail") ?? "it does not say why"}")
+                .Knock { friend } => h.missed(friend)
+                .Call { friend, .. } => h.missed(friend)
+                .Stream { cid: of } => h.hang_up(of)
+            }
+            .None => ()
+        }
+        _ => ()
+    }
+}
+
+// People.
+
+/// The people as Octropy has them. `all`: what is not mentioned is empty, not unchanged.
+fn Hub.changed_people(mut h: Hub, v: std.json.Value, all: bool) needs { Sys, design.host.Host } {
+    if at(v, "profile") is .Object { .. } { h.profile = at(v, "profile") }
+    if all || at(v, "friends").is_array() {
+        let next: Vec<Person> = []
+        for f in things(v, "friends") {
+            let .Some(id) = maybe_word(f, "id") else { continue }
+            let p = match h.person(id) {
+                .Some(i) => h.people[i].clone()
+                .None => Person { id: id.clone(), name: "", asked: false, arrived: false, due: now(), wait: 0, busy: false, queue: [] }
+            }
+            p.name = clean(word(f, "name"))
+            p.asked = yes(f, "requested")
+            p.arrived = yes(f, "request_arrived")
+            next.push(move p)
+        }
+        next.sort_by({ a, b => std.text.cmp(a.id, b.id) })
+        h.people = next
+        let removed: Vec<u64> = []
+        for l in h.links { if h.person(l.friend).is_none() { removed.push(l.cid) } }
+        for cid in removed { h.hang_up(cid) }
+    }
+    if all || at(v, "pendingKnocks").is_array() {
+        let knocks = things(v, "pendingKnocks")
+        let asks: Vec<Ask> = []
+        let known: Vec<str> = []
+        // Newest first, and not all of them: anybody can ask.
+        for n in 0..knocks.len() {
+            let k = knocks[knocks.len() - 1 - n].clone()
+            let card = at(k, "card")
+            let .Some(sign) = maybe_word(card, "sign") else { continue }
+            let .Some(key) = design.canvas.base64(sign) else { continue }
+            let id = id_of(key)
+            if h.person(id).is_some() {
+                known.push(id)
+            } else {
+                asks.push(Ask { id: id, name: clean(word(card, "name")) })
+            }
+            if asks.len() + known.len() >= 100 { break }
+        }
+        h.asks = asks
+        // Those are on our list already, so there is nothing left to decide.
+        for id in known { h.answer(id, true) }
+    }
+}
+
+fn Hub.call(mut h: Hub, friend: str, bell: bool, move first: Vec<u8>) needs { Sys, design.host.Host } {
+    let alpn: str = if bell { BELL } else { CANVAS }
+    h.ask_for([("t", text("conn.open")), ("alpn", text(alpn)), ("to", text(friend))], .Call { friend: friend.clone(), bell: bell, first: first })
+}
+
+/// Calls everybody it is time to call, and says when to look again. Who does not answer is called ever less often: when they
+/// open Design, they call us.
+fn Hub.calls(mut h: Hub) -> Option<u64> needs { Sys, design.host.Host } {
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..h.people.len() {
+            if h.people[i].busy { continue }
+            if h.has_link(h.people[i].id) { continue }
+            match next {
+                .Some(j) => if h.people[i].due < h.people[j].due { next = .Some(i) }
+                .None => next = .Some(i)
+            }
+        }
+        let .Some(i) = next else { return .None }
+        if h.people[i].due > now() { return .Some(h.people[i].due) }
+        h.people[i].busy = true
+        let id = h.people[i].id.clone()
+        if h.people[i].asked && !h.people[i].arrived {
+            h.ask_for([("t", text("people.knock.sign")), ("to", text(id)), ("body", object([("kind", text("request"))]))], .Knock { friend: id.clone() })
+        } else {
+            h.call(id, false, std.bytes.of_str(h.name()))
+        }
+    }
+}
+
+/// Looks after the line when it is time, and says when the next time is.
+fn Hub.tick(mut h: Hub) -> Option<u64> needs { Sys, design.host.Host } {
+    if h.stage == 3 {
+        let next = h.calls()
+        h.show()
+        return next
+    }
+    if now() >= h.retry {
+        if h.stage == 0 { h.attach() } else { h.not_there("gone") }
+        h.show()
+    }
+    .Some(h.retry)
+}
+
+fn Hub.missed(mut h: Hub, friend: str) needs { Sys } {
+    let .Some(i) = h.person(friend) else { return }
+    h.people[i].busy = false
+    h.people[i].wait = std.num.max(std.num.min(h.people[i].wait * 2, LATE), SOON * 2)
+    h.people[i].due = now() + h.people[i].wait
+    let had = !h.people[i].queue.is_empty()
+    h.people[i].queue = []
+    if had { h.events.push(.Gone { friend: friend.clone() }) }
+}
+
+// Lines.
+
+fn Hub.close_conn(mut h: Hub, cid: u64) needs { Sys, design.host.Host } {
+    h.ask([("t", text("conn.close")), ("cid", count(cid)), ("code", count(0))])
+}
+
+/// There is a connection. With each friend there is one: a newer one means that they lost the older.
+fn Hub.joined(mut h: Hub, cid: u64, friend: str, bell: bool, ours: bool, move first: Vec<u8>) -> bool needs { Sys, design.host.Host } {
+    let old: Option<u64> = if bell { .None } else { match h.with_friend(friend) { .Some(i) => .Some(h.links[i].cid), .None => .None } }
+    // Unless both called at the same moment. Then both sides keep the call of the smaller id.
+    let keep = false
+    if old is .Some(o) && h.link(o) is .Some(i) {
+        let smaller = std.text.cmp(h.id, friend) is .Less
+        keep = h.links[i].ours != ours && now() - h.links[i].since < SOON * 5 && h.links[i].ours == smaller
+    }
+    let known = false
+    if h.person(friend) is .Some(p) {
+        if ours { h.people[p].busy = false }
+        known = true
+    }
+    if keep || !known {
+        h.close_conn(cid)
+        return false
+    }
+    if old is .Some(o) { h.hang_up(o) }
+    let out: Vec<Vec<u8>> = [be4(first.len()), first]
+    h.links.push(Link { cid: cid, friend: friend.clone(), bell: bell, ours: ours, since: now(), lane: .None, up: false, out: out, gone: 0, room: ROOM, buf: [], owed: 0 })
+    true
+}
+
+fn Hub.streams(mut h: Hub, cid: u64, lane: u64) needs { Sys, design.host.Host } {
+    let .Some(i) = h.link(cid) else { return }
+    h.links[i].lane = .Some(lane)
+    h.pump(cid)
+    let found: Option<u64> = .None
+    for n in 0..h.early.len() { if h.early[n].0 == lane { found = .Some(n) } }
+    if found is .Some(n) {
+        let waiting = h.early.remove(n) catch { std.NotFound { .. } => return }
+        h.bytes(lane, waiting.1.clone())
+    }
+}
+
+/// Sends as much as there is room for.
+fn Hub.pump(mut h: Hub, cid: u64) needs { Sys, design.host.Host } {
+    let .Some(i) = h.link(cid) else { return }
+    loop {
+        let .Some(lane) = h.links[i].lane else { break }
+        if h.links[i].out.is_empty() || h.links[i].room == 0 { break }
+        let whole_part = h.links[i].out[0].len()
+        let n = std.num.min(std.num.min(CHUNK, h.links[i].room), whole_part - h.links[i].gone)
+        let piece = h.links[i].out[0][h.links[i].gone..h.links[i].gone + n].to_vec()
+        h.put(1, BYTES, lane, piece)
+        h.links[i].room -= n
+        h.links[i].gone += n
+        if h.links[i].gone == whole_part {
+            let _ = h.links[i].out.remove(0) catch { std.NotFound { .. } => break }
+            h.links[i].gone = 0
+        }
+    }
+}
+
+fn Hub.bytes(mut h: Hub, lane: u64, move data: Vec<u8>) needs { Sys, design.host.Host } {
+    let found = h.on_lane(lane)
+    let .Some(cid) = found else {
+        for n in 0..h.early.len() {
+            if h.early[n].0 == lane {
+                h.early[n].1.append_copy(data)
+                return
+            }
+        }
+        h.early.push((lane, data))
+        return
+    }
+    let .Some(first_at) = h.link(cid) else { return }
+    h.links[first_at].owed += data.len()
+    h.links[first_at].buf.append_copy(data)
+    loop {
+        let .Some(i) = h.link(cid) else { return }
+        if h.links[i].buf.len() < 4 { break }
+        let size = from_be4(h.links[i].buf, 0)
+        // The first says who is there and is short.
+        if size > (if h.links[i].up { MOST } else { CHUNK }) {
+            h.hang_up(cid)
+            return
+        }
+        if h.links[i].buf.len() < 4 + size { break }
+        let message = h.links[i].buf[4..4 + size].to_vec()
+        let rest = h.links[i].buf[4 + size..].to_vec()
+        h.links[i].buf = rest
+        if h.links[i].up {
+            h.events.push(.Came { from: h.links[i].friend.clone(), bytes: message })
+        } else {
+            h.first_word(cid, move message)
+        }
+    }
+    // Only what has been dealt with makes room for more, so a flood waits at the other end and not here.
+    if h.link(cid) is .Some(i) && h.links[i].owed >= STEP {
+        let owed = h.links[i].owed
+        h.links[i].owed = 0
+        h.put(1, CREDIT, lane, be4(owed))
+    }
+}
+
+/// The first message on a line: the name of the friend, or what their Octropy says to our question.
+fn Hub.first_word(mut h: Hub, cid: u64, move message: Vec<u8>) needs { Sys, design.host.Host } {
+    let .Some(i) = h.link(cid) else { return }
+    let friend = h.links[i].friend.clone()
+    let bell = h.links[i].bell
+    let name = clean(std.text.from_utf8_lossy(message.clone()))
+    let .Some(p) = h.person(friend) else {
+        h.hang_up(cid)
+        return
+    }
+    let patch: Vec<(str, std.json.Value)> = []
+    if bell {
+        if yes(parsed_bytes(message), "ok") {
+            h.people[p].arrived = true
+            patch.push(("request_arrived", flag(true)))
+        }
+    } else {
+        h.links[i].up = true
+        for bytes in h.people[p].queue {
+            h.links[i].out.push(be4(bytes.len()))
+            h.links[i].out.push(bytes.clone())
+        }
+        h.people[p].queue = []
+        // They would not be here if they had not said yes.
+        if h.people[p].asked {
+            h.people[p].asked = false
+            patch.push(("requested", flag(false)))
+        }
+        if h.people[p].name != name && name.len() > 0 {
+            h.people[p].name = name.clone()
+            patch.push(("name", text(name)))
+        }
+    }
+    if !patch.is_empty() { h.ask([("t", text("people.friends.patch")), ("friendId", text(friend)), ("patch", object(patch))]) }
+    if bell { h.hang_up(cid) } else { h.pump(cid) }
+    h.show()
+}
+
+/// The connection is over, whoever ended it.
+fn Hub.hang_up(mut h: Hub, cid: u64) needs { Sys, design.host.Host } {
+    h.close_conn(cid)
+    let .Some(i) = h.link(cid) else { return }
+    let friend = h.links[i].friend.clone()
+    let up = h.links[i].up
+    let _ = h.links.remove(i) catch { std.NotFound { .. } => return }
+    if !up {
+        h.missed(friend)
+        return
+    }
+    if h.person(friend) is .Some(p) {
+        // The two sides do not call back at the same moment.
+        let smaller = std.text.cmp(h.id, friend) is .Less
+        h.people[p].due = now() + if smaller { SOON } else { SOON * 2 }
+        h.people[p].wait = 0
+    }
+    h.events.push(.Gone { friend: friend })
+}

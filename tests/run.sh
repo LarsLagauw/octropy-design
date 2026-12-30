@@ -1,6 +1,6 @@
 #!/bin/bash
-# All tests: the Rust ones, then the app itself (tests/*.js run inside it), behind every other window. Needs a release build.
-# `run.sh app` leaves out the Rust ones; `run.sh frames text` runs only those. APP=target/debug/design tests another build.
+# All tests: those of the code (`blood test`), then the app itself (tests/*.js run inside it), behind every other window. Needs a release
+# build. `run.sh app` leaves out those of the code; `run.sh frames text` runs only those. APP=<program> tests another build.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 app=${APP:-target/release/design}
@@ -17,11 +17,11 @@ try() { # script, folder with frames
   tail -1 "$dir/$1.txt" | grep -q 'ALL GOOD'
 }
 apps="view files more mended frames layers text draw parts play hostile"
-all=${*:-rust $apps}
+all=${*:-code $apps}
 [ "$all" != app ] || all=$apps
 one() {
   case $1 in
-    rust) cargo test --release --quiet 2>&1 | grep -E "^error|panicked|FAILED|test result" ;;
+    code) (cd blood && blood test --release 2>&1 | grep -v "^ *#\|^  pass") ;;
     hostile) # A frame that tries to get out, and somebody who would hear it.
       python3 -c '
 import http.server

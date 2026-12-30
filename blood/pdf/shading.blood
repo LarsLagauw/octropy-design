@@ -1,0 +1,440 @@
+/// Gradients: straight and round ones become SVG gradients; the rest (by function, or made of coloured
+/// triangles and patches) is painted into a picture.
+namespace design.pdf
+
+struct Shading {
+    kind: u64
+    space: u64
+    coords: Vec<f64>
+    domain: Vec<f64>
+    func: Func
+    extend: (bool, bool)
+    /// From the shading's own space to the one it is used in (kind 1).
+    matrix: Mat
+    data: Vec<u8>
+    decode: Vec<f64>
+    coord_bits: u64
+    comp_bits: u64
+    flag_bits: u64
+    per_row: u64
+}
+
+/// A corner of a painted triangle: where, and its colour (or one value for the function).
+@derive(Copy)
+struct Dot {
+    x: f64
+    y: f64
+    c: [f64; 3]
+}
+
+fn read_shading(mut s: Src, mut colors: Colors, id: pdf.ObjId, resources: Option<pdf.ObjId>) -> Option<Shading> {
+    let r = s.resolve(id)
+    if !s.is_dict(r) { return .None }
+    let kind = (s.num_of(r, "ShadingType") ?? 0.0).to_u64()
+    if kind < 1 || kind > 7 { return .None }
+    let cs = s.get(r, "ColorSpace")
+    let space: u64 = GRAY
+    if cs is .Some(x) { space = read_space(mut s, mut colors, x, resources, 0) }
+    let func: Func = .None
+    let f = s.get(r, "Function")
+    if f is .Some(x) { func = read_func(mut s, x, 0) }
+    let extend = s.items_of(r, "Extend")
+    let e0 = extend.len() > 0 && s.at(extend[0]) is .Bool(true)
+    let e1 = extend.len() > 1 && s.at(extend[1]) is .Bool(true)
+    let domain = s.nums_of(r, "Domain")
+    let m = s.nums_of(r, "Matrix")
+    let sh = Shading { kind, space, coords: s.nums_of(r, "Coords"), domain, func, extend: (e0, e1), matrix: Mat.from(m), data: [], decode: [], coord_bits: 0, comp_bits: 0, flag_bits: 0, per_row: 0 }
+    if kind >= 4 {
+        let data = s.stream(r)
+        let .Some(bytes) = data else { return .None }
+        sh.data = bytes.clone()
+        sh.decode = s.nums_of(r, "Decode")
+        sh.coord_bits = (s.num_of(r, "BitsPerCoordinate") ?? 0.0).to_u64()
+        sh.comp_bits = (s.num_of(r, "BitsPerComponent") ?? 0.0).to_u64()
+        sh.flag_bits = (s.num_of(r, "BitsPerFlag") ?? 0.0).to_u64()
+        sh.per_row = (s.num_of(r, "VerticesPerRow") ?? 0.0).to_u64()
+    }
+    .Some(sh)
+}
+
+/// The colour at `t` of a shading along a line.
+fn Shading.colour(sh: Shading, colors: Colors, t: f64) -> (f64, f64, f64) {
+    let v: Vec<f64> = [t]
+    if !(sh.func is .None) { v = sh.func.run([t]) }
+    colors.rgb(sh.space, v, 0)
+}
+
+/// Places along the way (0 to 1) to look at: all a sampled function knows of, and each side of the joints of a
+/// pieced one.
+fn places(sh: Shading) -> Vec<f64> {
+    let t0: f64 = if sh.domain.len() > 1 { sh.domain[0] } else { 0.0 }
+    let t1: f64 = if sh.domain.len() > 1 { sh.domain[1] } else { 1.0 }
+    let out: Vec<f64> = []
+    match sh.func {
+        .Power { domain: _, range: _, c0: _, c1: _, n } => {
+            let steps: u64 = if n == 1.0 { 1 } else { 64 }
+            for i in 0..steps + 1 { out.push(i.to_f64() / steps.to_f64()) }
+        },
+        .Stitch { domain: _, range: _, parts, bounds, encode: _ } => {
+            let from: f64 = 0.0
+            for i in 0..parts.len() {
+                let to: f64 = if i < bounds.len() && t1 != t0 { (bounds[i] - t0) / (t1 - t0) } else { 1.0 }
+                // Just inside each piece, so that a jump stays a jump.
+                out.push(from + 0.00001)
+                for k in 1..16u64 { out.push(from + (to - from) * k.to_f64() / 16.0) }
+                out.push(to - 0.00001)
+                from = to
+            }
+        },
+        .Sampled { domain: _, range: _, size, bits: _, encode: _, decode: _, data: _ } => {
+            let n: u64 = if size.len() > 0 && size[0] > 1 { least(size[0] - 1, 1024) } else { 64 }
+            for i in 0..n + 1 { out.push(i.to_f64() / n.to_f64()) }
+        },
+        _ => {
+            for i in 0..257u64 { out.push(i.to_f64() / 256.0) }
+        },
+    }
+    if out.len() > 2000 { out.truncate(2000) }
+    out
+}
+
+/// The stops of a gradient: of all the places looked at, those that a straight line between its neighbours would
+/// get wrong by more than can be seen.
+fn stops(sh: Shading, colors: Colors) -> Vec<(f64, (f64, f64, f64))> {
+    let t0: f64 = if sh.domain.len() > 1 { sh.domain[0] } else { 0.0 }
+    let t1: f64 = if sh.domain.len() > 1 { sh.domain[1] } else { 1.0 }
+    let all: Vec<(f64, (f64, f64, f64))> = []
+    for p in places(sh) {
+        let x: f64 = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p }
+        all.push((x, sh.colour(colors, t0 + x * (t1 - t0))))
+    }
+    if all.len() < 3 { return all }
+    let out: Vec<(f64, (f64, f64, f64))> = [all[0]]
+    let from: u64 = 0
+    let to: u64 = 2
+    while to < all.len() {
+        let a = all[from]
+        let b = all[to]
+        let span = b.0 - a.0
+        let straight = true
+        for k in from + 1..to {
+            let part: f64 = if span > 0.0 { (all[k].0 - a.0) / span } else { 0.0 }
+            let c = all[k].1
+            if (a.1.0 + (b.1.0 - a.1.0) * part - c.0).abs() > 0.003 || (a.1.1 + (b.1.1 - a.1.1) * part - c.1).abs() > 0.003 || (a.1.2 + (b.1.2 - a.1.2) * part - c.2).abs() > 0.003 {
+                straight = false
+                break
+            }
+        }
+        if !straight || to - from > 128 {
+            from = to - 1
+            out.push(all[from])
+        }
+        to += 1
+    }
+    out.push(all[all.len() - 1])
+    out
+}
+
+/// A `<linearGradient>` or `<radialGradient>` for kinds 2 and 3, placed by `m`; gives its number.
+fn gradient(mut svg: Svg, colors: Colors, sh: Shading, m: Mat) -> Option<u64> {
+    let c = sh.coords.clone()
+    let t0: f64 = if sh.domain.len() > 1 { sh.domain[0] } else { 0.0 }
+    let t1: f64 = if sh.domain.len() > 1 { sh.domain[1] } else { 1.0 }
+    let id = svg.id()
+    let out = ""
+    let name: str = if sh.kind == 2 { "linearGradient" } else { "radialGradient" }
+    if sh.kind == 2 && c.len() >= 4 {
+        out.push("<linearGradient id=\"g$id\" gradientUnits=\"userSpaceOnUse\" x1=\"${short(c[0])}\" y1=\"${short(c[1])}\" x2=\"${short(c[2])}\" y2=\"${short(c[3])}\"")
+    } else if sh.kind == 3 && c.len() >= 6 {
+        out.push("<radialGradient id=\"g$id\" gradientUnits=\"userSpaceOnUse\" fx=\"${short(c[0])}\" fy=\"${short(c[1])}\" fr=\"${short(c[2])}\" cx=\"${short(c[3])}\" cy=\"${short(c[4])}\" r=\"${short(c[5])}\"")
+    } else {
+        return .None
+    }
+    out.push(" gradientTransform=\"${matrix_text(m)}\">")
+    let marks = stops(sh, colors)
+    if !sh.extend.0 { out.push("<stop offset=\"0\" stop-color=\"${hex_colour(sh.colour(colors, t0))}\" stop-opacity=\"0\"/>") }
+    for m in marks { out.push("<stop offset=\"${fine(m.0)}\" stop-color=\"${hex_colour(m.1)}\"/>") }
+    if !sh.extend.1 { out.push("<stop offset=\"1\" stop-color=\"${hex_colour(sh.colour(colors, t1))}\" stop-opacity=\"0\"/>") }
+    out.push("</$name>")
+    svg.define(out)
+    .Some(id)
+}
+
+/// Kinds 1 and 4 to 7 as a picture over the part of the page given by `area`; `m` places the shading.
+fn painted_shading(colors: Colors, sh: Shading, m: Mat, area: Box4) -> Option<(str, Box4)> {
+    let triangles: Vec<Dot> = []
+    if sh.kind >= 4 {
+        triangles = mesh(colors, sh)
+        for i in 0..triangles.len() {
+            let p = m.apply(triangles[i].x, triangles[i].y)
+            triangles[i] = Dot { x: p.0, y: p.1, c: triangles[i].c }
+        }
+    }
+    let bounds = area
+    if sh.kind >= 4 {
+        let b = Box4.empty()
+        for d in triangles { b.add(d.x, d.y) }
+        bounds = area.meet(b)
+    } else if sh.domain.len() >= 4 {
+        let b = Box4.empty()
+        let full = m.then(sh.matrix)
+        for x in [sh.domain[0], sh.domain[1]] {
+            for y in [sh.domain[2], sh.domain[3]] {
+                let p = full.apply(x, y)
+                b.add(p.0, p.1)
+            }
+        }
+        bounds = area.meet(b)
+    }
+    let w = bounds.x1 - bounds.x0
+    let h = bounds.y1 - bounds.y0
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let scale: f64 = std.f64.min(1.5, 700.0 / std.f64.max(w, h))
+    let pw = std.f64.max(1.0, (w * scale).ceil()).to_u64()
+    let ph = std.f64.max(1.0, (h * scale).ceil()).to_u64()
+    if pw * ph > 1_000_000 { return .None }
+    let pixels: Vec<u8> = Vec.filled(pw * ph * 4, 0u8)
+    // Values of a function, ready made.
+    let ramp: Vec<(f64, f64, f64)> = []
+    let t0: f64 = if sh.decode.len() > 5 { sh.decode[4] } else { 0.0 }
+    let t1: f64 = if sh.decode.len() > 5 { sh.decode[5] } else { 1.0 }
+    let by_value = sh.kind >= 4 && !(sh.func is .None)
+    if by_value {
+        for i in 0..256u64 {
+            let v = sh.func.run([t0 + (t1 - t0) * i.to_f64() / 255.0])
+            ramp.push(colors.rgb(sh.space, v, 0))
+        }
+    }
+    if sh.kind == 1 {
+        let back = m.then(sh.matrix).inverse()
+        let .Some(inv) = back else { return .None }
+        let d: Vec<f64> = [0.0, 1.0, 0.0, 1.0]
+        if sh.domain.len() >= 4 { d = sh.domain.clone() }
+        for y in 0..ph {
+            for x in 0..pw {
+                let p = inv.apply(bounds.x0 + (x.to_f64() + 0.5) / scale, bounds.y0 + (y.to_f64() + 0.5) / scale)
+                if p.0 < d[0] || p.0 > d[1] || p.1 < d[2] || p.1 > d[3] { continue }
+                let v = sh.func.run([p.0, p.1])
+                let c = colors.rgb(sh.space, v, 0)
+                let at = (y * pw + x) * 4
+                pixels[at] = byte_of(c.0)
+                pixels[at + 1] = byte_of(c.1)
+                pixels[at + 2] = byte_of(c.2)
+                pixels[at + 3] = 255
+            }
+        }
+    } else {
+        let work: u64 = 0
+        let i: u64 = 0
+        while i + 3 <= triangles.len() {
+            let a = triangles[i]
+            let b = triangles[i + 1]
+            let c = triangles[i + 2]
+            i += 3
+            let ax = (a.x - bounds.x0) * scale
+            let ay = (a.y - bounds.y0) * scale
+            let bx = (b.x - bounds.x0) * scale
+            let by = (b.y - bounds.y0) * scale
+            let cx = (c.x - bounds.x0) * scale
+            let cy = (c.y - bounds.y0) * scale
+            let det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+            if det.abs() < 1.0e-9 { continue }
+            let x0 = pixel(std.f64.min(ax, std.f64.min(bx, cx)).floor(), pw)
+            let y0 = pixel(std.f64.min(ay, std.f64.min(by, cy)).floor(), ph)
+            let x1 = pixel(std.f64.max(ax, std.f64.max(bx, cx)).ceil() + 1.0, pw)
+            let y1 = pixel(std.f64.max(ay, std.f64.max(by, cy)).ceil() + 1.0, ph)
+            if x0 >= x1 || y0 >= y1 { continue }
+            work += (x1 - x0) * (y1 - y0)
+            if work > 40_000_000 { break }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let px = x.to_f64() + 0.5
+                    let py = y.to_f64() + 0.5
+                    let l1 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) / det
+                    let l2 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) / det
+                    let l3 = 1.0 - l1 - l2
+                    // A little over the edge, so that neighbours leave no seam.
+                    if l1 < -0.02 || l2 < -0.02 || l3 < -0.02 { continue }
+                    let v0 = l1 * a.c[0] + l2 * b.c[0] + l3 * c.c[0]
+                    let rgb = if by_value {
+                        let k = if t1 == t0 { 0.0 } else { (v0 - t0) / (t1 - t0) }
+                        ramp[std.f64.max(0.0, std.f64.min(255.0, k * 255.0)).to_u64()]
+                    } else {
+                        (v0, l1 * a.c[1] + l2 * b.c[1] + l3 * c.c[1], l1 * a.c[2] + l2 * b.c[2] + l3 * c.c[2])
+                    }
+                    let at = (y * pw + x) * 4
+                    pixels[at] = byte_of(rgb.0)
+                    pixels[at + 1] = byte_of(rgb.1)
+                    pixels[at + 2] = byte_of(rgb.2)
+                    pixels[at + 3] = 255
+                }
+            }
+        }
+    }
+    let bytes = png(pw, ph, 4, pixels)
+    .Some((data_uri("image/png", bytes.view_of()), Box4 { x0: bounds.x0, y0: bounds.y0, x1: bounds.x0 + pw.to_f64() / scale, y1: bounds.y0 + ph.to_f64() / scale }))
+}
+
+/// A place among `most` pixels.
+fn pixel(v: f64, most: u64) -> u64 {
+    if v > 0.0 { least(std.f64.min(v, 1000000.0).to_u64(), most) } else { 0 }
+}
+
+struct Bits {
+    at: u64
+}
+
+fn Bits.take(mut b: Bits, data: Vec<u8>, bits: u64) -> u64 {
+    let v = sample(data, b.at, bits)
+    b.at += bits
+    v
+}
+
+fn Bits.align(mut b: Bits) {
+    b.at = (b.at + 7) / 8 * 8
+}
+
+fn Shading.point(sh: Shading, mut b: Bits) -> (f64, f64) {
+    let d: view [f64] = sh.decode.view_of()
+    let top = ((1 << sh.coord_bits) - 1).to_f64()
+    let x = d[0] + b.take(sh.data, sh.coord_bits).to_f64() * (d[1] - d[0]) / top
+    let y = d[2] + b.take(sh.data, sh.coord_bits).to_f64() * (d[3] - d[2]) / top
+    (x, y)
+}
+
+/// The colour of a corner: red, green and blue, or the value for the function.
+fn Shading.shade(sh: Shading, colors: Colors, mut b: Bits, n: u64) -> [f64; 3] {
+    let top = ((1 << sh.comp_bits) - 1).to_f64()
+    let values: Vec<f64> = []
+    for i in 0..n { values.push(sh.decode[4 + 2 * i] + b.take(sh.data, sh.comp_bits).to_f64() * (sh.decode[5 + 2 * i] - sh.decode[4 + 2 * i]) / top) }
+    if sh.func is .None {
+        let c = colors.rgb(sh.space, values, 0)
+        [c.0, c.1, c.2]
+    } else {
+        [values[0], 0.0, 0.0]
+    }
+}
+
+/// The triangles of a mesh, three corners each, in the space of the shading.
+fn mesh(colors: Colors, sh: Shading) -> Vec<Dot> {
+    let out: Vec<Dot> = []
+    let n: u64 = if sh.func is .None { colors.size(sh.space) } else { 1 }
+    let d = sh.decode.clone()
+    if n == 0 || n > 32 || d.len() < 4 + 2 * n || sh.coord_bits == 0 || sh.coord_bits > 32 || sh.comp_bits == 0 || sh.comp_bits > 16 { return out }
+    let total = sh.data.len() * 8
+    let b = Bits { at: 0 }
+    if sh.kind == 4 {
+        let held: Vec<Dot> = []
+        while b.at + sh.flag_bits + 2 * sh.coord_bits + n * sh.comp_bits <= total && out.len() < 60_000 {
+            let flag = b.take(sh.data, sh.flag_bits) & 3
+            let p = sh.point(mut b)
+            let c = sh.shade(colors, mut b, n)
+            b.align()
+            let v = Dot { x: p.0, y: p.1, c }
+            if held.len() < 3 || (flag == 0 && held.len() == 3) {
+                if held.len() == 3 { held = [] }
+                held.push(v)
+                if held.len() == 3 {
+                    for k in 0..3 { out.push(held[k]) }
+                }
+            } else {
+                let first = if flag == 1 { held[1] } else { held[0] }
+                let second = held[2]
+                held = [first, second, v]
+                for k in 0..3 { out.push(held[k]) }
+            }
+        }
+    } else if sh.kind == 5 {
+        let row = sh.per_row
+        if row < 2 || row > 10_000 { return out }
+        let all: Vec<Dot> = []
+        while b.at + 2 * sh.coord_bits + n * sh.comp_bits <= total && all.len() < 40_000 {
+            let p = sh.point(mut b)
+            let c = sh.shade(colors, mut b, n)
+            b.align()
+            all.push(Dot { x: p.0, y: p.1, c })
+        }
+        let rows = all.len() / row
+        for j in 1..rows {
+            for i in 1..row {
+                let a = all[(j - 1) * row + i - 1]
+                let e = all[(j - 1) * row + i]
+                let f = all[j * row + i - 1]
+                let g = all[j * row + i]
+                for v in [a, e, f, e, g, f] { out.push(v) }
+            }
+        }
+    } else {
+        // Patches: twelve points around (kind 7 has four more inside), four colours at the corners.
+        let xs: Vec<(f64, f64)> = []
+        let cs: Vec<[f64; 3]> = []
+        let extra: u64 = if sh.kind == 7 { 4 } else { 0 }
+        let patches: u64 = 0
+        while b.at + sh.flag_bits + 8 * 2 * sh.coord_bits + 2 * n * sh.comp_bits <= total && patches < 3000 {
+            let flag = b.take(sh.data, sh.flag_bits) & 3
+            let points: Vec<(f64, f64)> = []
+            let shades: Vec<[f64; 3]> = []
+            if flag != 0 {
+                if xs.len() < 12 || cs.len() < 4 { break }
+                // Takes over one edge of the patch before.
+                let from: u64 = 3 * flag
+                for k in 0..4 { points.push(xs[(from + k) % 12]) }
+                shades.push(cs[flag % 4])
+                shades.push(cs[(flag + 1) % 4])
+            }
+            while points.len() < 12 { points.push(sh.point(mut b)) }
+            for _ in 0..extra { let _ = sh.point(mut b) }
+            while shades.len() < 4 { shades.push(sh.shade(colors, mut b, n)) }
+            b.align()
+            xs = points
+            cs = shades
+            patches += 1
+            patch(mut out, xs, cs)
+            if out.len() > 120_000 { break }
+        }
+    }
+    out
+}
+
+fn cubic(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), t: f64) -> (f64, f64) {
+    let u = 1.0 - t
+    let p = u * u * u
+    let q = 3.0 * u * u * t
+    let r = 3.0 * u * t * t
+    let s = t * t * t
+    (p * a.0 + q * b.0 + r * c.0 + s * d.0, p * a.1 + q * b.1 + r * c.1 + s * d.1)
+}
+
+/// A Coons patch as a grid of triangles. Its edges: points 0-3, 3-6, 6-9 and 9-0.
+fn patch(mut out: Vec<Dot>, p: Vec<(f64, f64)>, c: Vec<[f64; 3]>) {
+    let steps: u64 = 10
+    let grid: Vec<Dot> = []
+    for j in 0..steps + 1 {
+        let v = j.to_f64() / steps.to_f64()
+        for i in 0..steps + 1 {
+            let u = i.to_f64() / steps.to_f64()
+            // Edges: bottom and top run with u, left and right with v.
+            let c1 = cubic(p[0], p[1], p[2], p[3], v)
+            let c2 = cubic(p[9], p[8], p[7], p[6], v)
+            let d1 = cubic(p[0], p[11], p[10], p[9], u)
+            let d2 = cubic(p[3], p[4], p[5], p[6], u)
+            let x = (1.0 - u) * c1.0 + u * c2.0 + (1.0 - v) * d1.0 + v * d2.0 - ((1.0 - u) * (1.0 - v) * p[0].0 + u * (1.0 - v) * p[9].0 + (1.0 - u) * v * p[3].0 + u * v * p[6].0)
+            let y = (1.0 - u) * c1.1 + u * c2.1 + (1.0 - v) * d1.1 + v * d2.1 - ((1.0 - u) * (1.0 - v) * p[0].1 + u * (1.0 - v) * p[9].1 + (1.0 - u) * v * p[3].1 + u * v * p[6].1)
+            let shade = [0.0f64; 3]
+            for k in 0..3 {
+                shade[k] = (1.0 - u) * (1.0 - v) * c[0][k] + (1.0 - u) * v * c[1][k] + u * v * c[2][k] + u * (1.0 - v) * c[3][k]
+            }
+            grid.push(Dot { x, y, c: shade })
+        }
+    }
+    let w = steps + 1
+    for j in 0..steps {
+        for i in 0..steps {
+            let a = grid[j * w + i]
+            let b = grid[j * w + i + 1]
+            let d = grid[(j + 1) * w + i]
+            let e = grid[(j + 1) * w + i + 1]
+            for v in [a, b, d, b, e, d] { out.push(v) }
+        }
+    }
+}

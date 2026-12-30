@@ -1,0 +1,227 @@
+/// The list of canvases, what is done with their files, and what goes from one canvas into another.
+namespace design.app
+
+/// The `.design` files in a folder.
+priv fn canvases_in(folder: str) -> Vec<str> needs { Sys } {
+    let entries = try std.sys.Fs.list(folder)
+    let out: Vec<str> = []
+    if entries is .Ok(all) {
+        for e in all {
+            if e.name.ends_with(".design") { out.push(std.path.join(folder, e.name)) }
+        }
+    }
+    out
+}
+
+priv fn seconds_of(path: str) -> Option<u64> needs { Sys } {
+    let s = try std.sys.Fs.stat(path)
+    if s is .Ok(about) { return .Some((about.modified.ns / 1_000_000_000).to_u64()) }
+    .None
+}
+
+struct Row {
+    changed: u64
+    row: std.json.Value
+}
+
+/// The canvases in our folder, and those from elsewhere that were opened before; the last changed first.
+fn App.files(mut app: App, also: Vec<std.json.Value>) -> std.json.Value needs { Sys, design.host.Host } {
+    let paths = canvases_in(app.home)
+    for p in also {
+        let .Some(path) = p.as_str() else { continue }
+        if path.ends_with(".design") && folder_of(path) != app.home { paths.push(path) }
+    }
+    let rows: Vec<Row> = []
+    for path in paths {
+        let .Some(changed) = seconds_of(path) else { continue }
+        let small = app.picture(path)
+        let picture: std.json.Value = match seconds_of(small) {
+            .Some(when) => {
+                let (stem, _) = split_name(leaf_of(small))
+                text("/picture/$stem?$when")
+            }
+            .None => .Null
+        }
+        let (name, _) = split_name(leaf_of(path))
+        let row = object([("path", text(path)), ("name", text(name)), ("changed", count(changed)), ("made", count(design.host.Host.born(path))), ("picture", picture)])
+        rows.push(Row { changed: changed, row: row })
+    }
+    rows.sort_by({ a, b => b.changed.cmp(a.changed) })
+    let out: Vec<std.json.Value> = []
+    for r in rows { out.push(r.row.clone()) }
+    list(out)
+}
+
+fn App.file(mut app: App, what: str, path: str, name: str) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let folder = folder_of(path)
+    let open = app.find(path)
+    // What was drawn last belongs in it first.
+    if open is .Some(c) {
+        let i = app.at(c)?
+        app.canvases[i].canvas.sync()?
+    }
+    match what {
+        "rename" => {
+            let new = free(folder, "$name.design")
+            std.sys.Fs.rename(path, new) catch { std.sys.IoError { kind, path: at } => fail design.canvas.io_failed(std.sys.IoError { kind, path: at }) }
+            std.sys.Fs.rename(app.picture(path), app.picture(new)) catch { std.sys.IoError { .. } => () }
+            if open is .Some(c) {
+                let i = app.at(c)?
+                app.canvases[i].canvas.moved_to(new)
+                app.moved_at(i)
+            }
+            text(new)
+        }
+        "duplicate" => {
+            let (stem, _) = split_name(leaf_of(path))
+            let new = free(folder, "$stem copy.design")
+            write_file(new, read_file(path)?)?
+            let picture = try read_file(app.picture(path))
+            match move picture {
+                .Ok(b) => write_file(app.picture(new), b) catch { design.canvas.Failed { .. } => () }
+                .Err(_) => ()
+            }
+            // Whoever shares the first does not share the second.
+            let canvas = design.canvas.Canvas.open(new)?
+            let renamed: Result<(), design.canvas.Failed> = if canvas.id().is_some() { try canvas.set_id(random()) } else { .Ok(()) }
+            canvas.close()
+            if renamed is .Err(e) { fail design.canvas.failed(e.why) }
+            text(new)
+        }
+        _ => {
+            if open is .Some(c) { app.shut(c) }
+            if !design.host.Host.trash(path) { fail design.canvas.failed("The system did not take it into the bin.") }
+            std.sys.Fs.remove(app.picture(path)) catch { std.sys.IoError { .. } => () }
+            .Null
+        }
+    }
+}
+
+/// Pictures and fonts that this text names and the canvas does not have, taken over from the canvas they come from, or any
+/// that is open.
+fn App.bring(mut app: App, c: u64, written: str, from: Option<str>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let parts = std.text.split(written, "asset:")
+    let i = app.at(c)?
+    for p in 1..parts.len() {
+        if parts[p].len() < 64 { continue }
+        let name: str = parts[p][0..64]
+        if app.canvases[i].canvas.has(name) { continue }
+        let found: Option<(str, Vec<u8>)> = .None
+        for j in 0..app.canvases.len() {
+            if found.is_none() { found = app.canvases[j].canvas.asset(name) }
+        }
+        if found.is_none() {
+            if from is .Some(path) {
+                let other = try design.canvas.Canvas.open(path)
+                if other is .Ok(canvas) {
+                    found = canvas.asset(name)
+                    canvas.close()
+                }
+            }
+        }
+        if found is .Some((kind, bytes)) { let _ = app.canvases[i].canvas.keep(kind, bytes)? }
+    }
+}
+
+priv fn wanted_one(wanted: Option<Vec<str>>, name: str, any_case: bool) -> bool {
+    let .Some(names) = wanted else { return true }
+    for n in names {
+        if n == name || any_case && std.text.lower(n) == std.text.lower(name) { return true }
+    }
+    false
+}
+
+priv fn row_named(rows: Vec<std.json.Value>, t: std.json.Value, fonts: bool) -> Option<std.json.Value> {
+    for m in rows {
+        if at(m, "name") == at(t, "name") && (!fonts || at(m, "asset") == at(t, "asset")) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+struct Piece {
+    id: str
+    name: str
+    html: str
+}
+
+/// Copies components from one canvas into another, with the tokens and pictures they use. What was copied before is brought
+/// up to date. `style`: also all other tokens, the themes, fonts and rules.
+fn App.import(mut app: App, from: u64, to: u64, wanted: Option<Vec<str>>, any_case: bool, style: bool, who: str) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let (steps, names) = app.import_steps(from, to, wanted, any_case, style)?
+    let t = app.at(to)?
+    let done = app.canvases[t].canvas.edit(steps, who)?
+    object([("names", texts(names)), ("changed", at(done, "changed"))])
+}
+
+/// What `to` has to do to have these components of `from`, and their names.
+fn App.import_steps(mut app: App, from: u64, to: u64, wanted: Option<Vec<str>>, any_case: bool, style: bool) -> (Vec<std.json.Value>, Vec<str>) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    if from == to { fail design.canvas.failed("That is the same canvas.") }
+    let f = app.at(from)?
+    if app.canvases[f].canvas.id().is_none() { app.canvases[f].canvas.set_id(random())? }
+    let origin: str = (app.canvases[f].canvas.id() ?? "").clone()
+    let pieces: Vec<Piece> = []
+    for o in each(app.canvases[f].canvas.components()) {
+        if yes(o, "gone") || !wanted_one(wanted, word(o, "name"), any_case) { continue }
+        let .Some(part) = design.canvas.Id.parse(word(o, "id")) else { continue }
+        pieces.push(Piece { id: word(o, "id"), name: word(o, "name"), html: app.canvases[f].canvas.outer(part, false) })
+    }
+    let tokens = app.canvases[f].canvas.tokens()
+    let rules = app.canvases[f].canvas.notes("rules", "rule")
+
+    let all_html: str = ""
+    for p in pieces { all_html.push(p.html) }
+    app.bring(to, all_html, .None)?
+    let t = app.at(to)?
+    let have = each(app.canvases[t].canvas.components())
+    let shelf: str = if pieces.is_empty() { "" } else { app.canvases[t].canvas.shelf()? }
+    let mine = app.canvases[t].canvas.tokens()
+    let my_rules = app.canvases[t].canvas.notes("rules", "rule")
+
+    let steps: Vec<std.json.Value> = []
+    let lists: [(str, str); 4] = [("tokens", "token"), ("themes", "theme"), ("fonts", "font"), ("rules", "rule")]
+    for l in 0..4 {
+        let (name, kind) = (lists[l].0.clone(), lists[l].1.clone())
+        let holder = app.canvases[t].canvas.home(name)?
+        let holder_name = "$holder"
+        let theirs = if name == "rules" { each(rules) } else { things(tokens, name) }
+        let ours = if name == "rules" { each(my_rules) } else { things(mine, name) }
+        for item in theirs {
+            let used = style || name == "tokens" && all_html.contains("var(--${word(item, "name")})")
+            let old = row_named(ours, item, name == "fonts")
+            // Asked for the whole style, a value that is another one there comes along.
+            if style && old.is_some() {
+                let was = old ?? .Null
+                let new = design.canvas.Object.new()
+                if item is .Object { keys, values } {
+                    for k in 0..keys.len() {
+                        if keys[k] != "id" && at(was, keys[k]) != values[k] { new.set(keys[k], values[k].clone()) }
+                    }
+                }
+                if !new.is_empty() { steps.push(list([text("set"), at(was, "id"), new.value()])) }
+            } else if used && old.is_none() {
+                if maybe_word(item, "asset") is .Some(asset) { app.bring(to, "asset:$asset", .None)? }
+                let values = design.canvas.Object.new()
+                if item is .Object { keys, values: all } {
+                    for k in 0..keys.len() { if keys[k] != "id" { values.set(keys[k], all[k].clone()) } }
+                }
+                steps.push(list([text("part"), text(holder_name), text(kind), values.value()]))
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for p in pieces {
+        let mark = "$origin/${p.id}"
+        let there_already: Option<str> = .None
+        for h in have {
+            if word(h, "from") == mark { there_already = maybe_word(h, "id") }
+        }
+        match there_already {
+            .Some(old) => steps.push(list([text("become"), text(old), text(p.html)]))
+            .None => steps.push(list([text("add"), text("$shelf#body"), .Null, text(p.html)]))
+        }
+        let marked = object([("@data-o-from", text(mark)), ("$$position", .Null), ("$$left", .Null), ("$$top", .Null)])
+        steps.push(list([text("set"), text("=${steps.len() - 1}"), marked]))
+        names.push(p.name.clone())
+    }
+    (steps, names)
+}

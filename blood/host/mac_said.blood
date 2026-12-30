@@ -1,0 +1,285 @@
+/// What the system calls: each notes what happened and returns, and the program takes it from the list. Only a few answer
+/// here: whether a window may close, where a page may go, and the panel of a field that takes a file.
+namespace design.host
+
+/// The body of a request: WebKit gives it whole, or as a stream.
+priv fn request_body(request: Obj) -> Vec<u8> needs { Cocoa } {
+    if Cocoa.body(request) is .Some(data) { return bytes_of(data) }
+    let .Some(stream) = Cocoa.body_stream(request) else { return [] }
+    Cocoa.open_stream(stream)
+    let out = std.bytes.Bytes.new()
+    let chunk: Vec<u8> = Vec.filled(65536, 0)
+    while Cocoa.has_bytes(stream) {
+        let n = Cocoa.read_stream(stream, mut chunk.items.slice_mut(0, 65536))
+        if n <= 0 { break }
+        out.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    Cocoa.close_stream(stream)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn view_of(h: u64, webview: Obj) -> View {
+    std.hot.with_box<Queue, View>(h) { q =>
+        if q.player is .Some(p) && p.view == webview { View.Player }
+        else if q.studio is .Some(s) && s.view == webview { View.Studio }
+        else { View.Main }
+    }
+}
+
+priv fn header_of(request: Obj, name: str) -> str needs { Cocoa } {
+    text_of(Cocoa.header(request, ns(name)))
+}
+
+priv fn asked(this: Obj, webview: Obj, task: Obj) needs { Cocoa, Rt, Gcd, std.mem.Arena } {
+    let .Some(h) = list_of(this) else { return }
+    let request = Cocoa.request(task)
+    let url = Cocoa.request_url(request)
+    let address = text(Cocoa.absolute(url))
+    let body = request_body(request)
+    let key = header_of(request, "x-key")
+    let name = header_of(request, "x-name")
+    let view = view_of(h, webview)
+    let _ = Cocoa.retain(task)
+    let _ = Cocoa.retain(url)
+    let id = std.hot.with_box_mut<Queue, u64>(h) { q =>
+        q.next += 1
+        q.tasks.insert(q.next, (task, url))
+        q.next
+    }
+    push(h, Event.Ask { task: id, view: view, url: address, key: key, name: name, body: body })
+}
+
+@target(os: "macos")
+@c_fn("design_start_task")
+pub fn start_task(this: Obj, cmd: Obj, webview: Obj, task: Obj) {
+    provide { MacSystem, std.mem.Arena } {
+        asked(this, webview, task)
+    }
+}
+
+priv fn stopped(this: Obj, task: Obj) needs { Cocoa, Rt } {
+    let .Some(h) = list_of(this) else { return }
+    let found = std.hot.with_box_mut<Queue, Option<(Obj, Obj)>>(h) { q =>
+        let which: Option<u64> = .None
+        for id in q.tasks.keys_view() {
+            if q.tasks.lookup(id) is .Some((t, u)) && t == task { which = .Some(id) }
+        }
+        match which {
+            .Some(id) => q.tasks.remove(id)
+            .None => .None
+        }
+    }
+    if found is .Some((t, u)) {
+        Cocoa.release(t)
+        Cocoa.release(u)
+    }
+}
+
+@target(os: "macos")
+@c_fn("design_stop_task")
+pub fn stop_task(this: Obj, cmd: Obj, webview: Obj, task: Obj) {
+    provide { MacSystem } {
+        stopped(this, task)
+    }
+}
+
+priv fn said(this: Obj, message: Obj) needs { Cocoa, Rt, Gcd } {
+    let .Some(h) = list_of(this) else { return }
+    push(h, Event.Said { text: text(Cocoa.description(Cocoa.message_body(message))) })
+}
+
+@target(os: "macos")
+@c_fn("design_message")
+pub fn message(this: Obj, cmd: Obj, contents: Obj, msg: Obj) {
+    provide { MacSystem } {
+        said(this, msg)
+    }
+}
+
+priv fn page_loaded(this: Obj, webview: Obj) needs { Cocoa, Rt, Gcd } {
+    let .Some(h) = list_of(this) else { return }
+    let url = match Cocoa.view_url(webview) { .Some(u) => text(Cocoa.absolute(u)), .None => "" }
+    push(h, Event.Loaded { view: view_of(h, webview), url: url })
+}
+
+@target(os: "macos")
+@c_fn("design_loaded")
+pub fn loaded(this: Obj, cmd: Obj, webview: Obj, navigation: Obj) {
+    provide { MacSystem } {
+        page_loaded(this, webview)
+    }
+}
+
+/// Our own pages and nothing else: a page that was dropped on the window, or a link, goes nowhere.
+priv fn may_go(this: Obj, webview: Obj, action: Obj, handler: Obj) needs { Cocoa, Rt, Called, std.Unsafe } {
+    let url = text(Cocoa.absolute(Cocoa.request_url(Cocoa.request(action))))
+    let studio = match list_of(this) { .Some(h) => view_of(h, webview) == View.Studio, .None => false }
+    let ours = if studio { url.starts_with("design://localhost/still/") } else { url.starts_with("design://localhost/") }
+    // The function of a block of the system stands sixteen bytes in.
+    let fp = std.ffi.Ptr.from_raw<u64>(handler.raw + 16).read()
+    Called.decide(fp, handler, if ours || url.starts_with("about:") { 1 } else { 0 })
+}
+
+@target(os: "macos")
+@c_fn("design_policy")
+pub fn policy(this: Obj, cmd: Obj, webview: Obj, action: Obj, handler: Obj) {
+    provide { std.Unsafe, MacSystem } {
+        may_go(this, webview, action, handler)
+    }
+}
+
+/// A field of the page that takes a file: the system's own panel.
+priv fn pick_for_page(params: Obj, handler: Obj) needs { Cocoa, Called, std.Unsafe } {
+    let panel = Cocoa.open_panel(Cocoa.NSOpenPanel())
+    Cocoa.set_choose_files(panel, true)
+    Cocoa.set_choose_many(panel, Cocoa.allows_many(params))
+    Cocoa.set_choose_folders(panel, Cocoa.allows_folders(params))
+    let urls: Option<Obj> = if Cocoa.run_modal(panel) == 1 { .Some(Cocoa.urls(panel)) } else { .None }
+    let fp = std.ffi.Ptr.from_raw<u64>(handler.raw + 16).read()
+    Called.give(fp, handler, urls)
+}
+
+@target(os: "macos")
+@c_fn("design_upload")
+pub fn upload(this: Obj, cmd: Obj, webview: Obj, params: Obj, frame: Obj, handler: Obj) {
+    provide { std.Unsafe, MacSystem } {
+        pick_for_page(params, handler)
+    }
+}
+
+priv fn closing(this: Obj, window: Obj) needs { Cocoa, Rt, Gcd } {
+    let .Some(h) = list_of(this) else { return }
+    let view = std.hot.with_box<Queue, View>(h) { q => if q.player is .Some(p) && p.window == window { View.Player } else { View.Main } }
+    push(h, Event.Close { view: view })
+}
+
+@target(os: "macos")
+@c_fn("design_should_close")
+pub fn should_close(this: Obj, cmd: Obj, window: Obj) -> bool {
+    provide { MacSystem } {
+        closing(this, window)
+    }
+    // The program closes it, once the page has saved what was being typed.
+    false
+}
+
+priv fn started(this: Obj) needs { Cocoa, Rt } {
+    let .Some(h) = list_of(this) else { return }
+    if trying(h) { return }
+    Cocoa.activate(app(), true)
+    if shown(h, .Main) is .Some(m) { Cocoa.key_and_front(m.window, .None) }
+}
+
+@target(os: "macos")
+@c_fn("design_launched")
+pub fn launched(this: Obj, cmd: Obj, notification: Obj) {
+    provide { MacSystem } {
+        started(this)
+    }
+}
+
+priv fn opened(this: Obj, urls: Obj) needs { Cocoa, Rt, Gcd } {
+    let .Some(h) = list_of(this) else { return }
+    for i in 0..Cocoa.count(urls) {
+        let url = Cocoa.at(urls, i)
+        let what = if Cocoa.is_file_url(url) { text_of(Cocoa.path(url)) } else { text(Cocoa.absolute(url)) }
+        push(h, Event.Open { what: what })
+    }
+}
+
+@target(os: "macos")
+@c_fn("design_open_urls")
+pub fn open_urls(this: Obj, cmd: Obj, application: Obj, urls: Obj) {
+    provide { MacSystem } {
+        opened(this, urls)
+    }
+}
+
+priv fn picked(this: Obj, sender: Obj) needs { Cocoa, Rt, Gcd } {
+    let .Some(h) = list_of(this) else { return }
+    let .Some(id) = Cocoa.represented(sender) else { return }
+    push(h, Event.Menu { id: text(id) })
+}
+
+@target(os: "macos")
+@c_fn("design_menu")
+pub fn menu_picked(this: Obj, cmd: Obj, sender: Obj) {
+    provide { MacSystem } {
+        picked(this, sender)
+    }
+}
+
+priv fn show_about(sender: Obj) needs { Cocoa } {
+    let .Some(options) = Cocoa.represented(sender) else { return }
+    Cocoa.about_panel(app(), options)
+}
+
+@target(os: "macos")
+@c_fn("design_about")
+pub fn about_picked(this: Obj, cmd: Obj, sender: Obj) {
+    provide { MacSystem } {
+        show_about(sender)
+    }
+}
+
+@target(os: "macos")
+@c_fn("design_draw")
+pub fn draw(this: Obj, cmd: Obj, move dirty: objc.CgRect) {
+    provide { MacSystem } {
+        if Cocoa.window_of(this) is .Some(w) { lights(w) }
+    }
+}
+
+/// Keys that the page did not use go to the menu.
+priv fn keys(event: Obj) needs { Cocoa } {
+    if Cocoa.main_menu(app()) is .Some(m) { let _ = Cocoa.key_equivalent(m, event) }
+}
+
+@target(os: "macos")
+@c_fn("design_key")
+pub fn key_down(this: Obj, cmd: Obj, event: Obj) {
+    provide { MacSystem } {
+        keys(event)
+    }
+}
+
+/// The first click on a window that was behind already counts.
+@target(os: "macos")
+@c_fn("design_first_mouse")
+pub fn first_mouse(this: Obj, cmd: Obj, event: Obj) -> bool { true }
+
+priv fn timed_out(ctx: u64) needs { Cocoa, Rt, Gcd } {
+    let (h, tag) = std.hot.box_into_inner<(u64, u64)>(ctx)
+    push(h, Event.Timer { tag: tag })
+}
+
+@target(os: "macos")
+@c_fn("design_timed")
+pub fn timed(ctx: u64) {
+    provide { MacSystem } {
+        timed_out(ctx)
+    }
+}
+
+priv fn ready(ctx: u64) needs { Cocoa, Rt, Gcd } {
+    let found = std.hot.try_with_box<(u64, i32, bool), (u64, i32, bool)>(ctx) { w => (w.0, w.1, w.2) }
+    let .Some((h, fd, write)) = found else { return }
+    // Told again as long as there is something, so once is enough until the program took it.
+    let waiting = std.hot.with_box<Queue, bool>(h) { q => has_ready(q.events, fd, write) }
+    if !waiting { push(h, Event.Ready { fd: fd, write: write }) }
+}
+
+priv fn has_ready(events: Vec<Event>, fd: i32, write: bool) -> bool {
+    for e in events {
+        if e is .Ready { fd: f, write: w } && f == fd && w == write { return true }
+    }
+    false
+}
+
+@target(os: "macos")
+@c_fn("design_watched")
+pub fn watched(ctx: u64) {
+    provide { MacSystem } {
+        ready(ctx)
+    }
+}

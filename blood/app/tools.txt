@@ -1,0 +1,174 @@
+get_guide	How to work here. Read it before the first design.
+	topic	string	start, html, design, components, tokens, prototype, files or comments
+set_status	Say in a few plain words what you are doing; the person sees it.
+	text!	string	
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame	string	Where you are working
+list_canvases	The canvases on this computer.
+create_canvas	A new, empty canvas; it opens in front.
+	name!	string	
+rename_canvas	Another name for a canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+	name!	string	
+duplicate_canvas	A copy of a canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+get_canvas	Pages and frames, and the rules, decisions, tokens and components to use. Start here.
+	canvas	string	Name or path; without it the canvas that is open in front
+create_page	A new page in the canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+	name!	string	
+update_page	Name, place, background or first screen of a page; or throw it away.
+	canvas	string	Name or path; without it the canvas that is open in front
+	page!	string	Id or name
+	name	string	
+	place	integer	0 is the first
+	color	string	CSS colour behind the frames
+	start	string	Frame where the prototype starts
+	delete	boolean	
+create_frame	A new frame. Without x and y it goes where there is room.
+	canvas	string	Name or path; without it the canvas that is open in front
+	name!	string	
+	html	string	A whole HTML page; may come later with write_frame
+	w	number	Width; 1440 if left out
+	h	number	Height; 900 if left out
+	x	number	
+	y	number	
+	page	string	Id or name of the page
+write_frame	Replaces all HTML of a frame. Long HTML can come in pieces, so that the person sees it grow.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+	html!	string	All of it, or the next piece
+	more	boolean	true: more pieces follow
+get_frame	The HTML of a frame, or of one layer in it.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+	layer	string	Id of a layer
+	ids	boolean	Also the ids of the layers, as data-o
+edit_frame	Replaces pieces of the HTML; everything else stays, also what the person changed meanwhile.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+	edits!	array	[{ "old": exact text that is there once, "new": what comes instead, "all": true for everywhere }]
+update_frame	Everything about a frame but its HTML.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+	name	string	
+	x	number	
+	y	number	
+	w	number	
+	h	number	
+	fit	boolean	As high as its content
+	page	string	Move to this page
+	order	string	front or back
+	status	string	draft, review or implemented; only the person approves
+	theme	string	A theme of the tokens, or empty
+	locked	boolean	Holds back the person, not you
+	hidden	boolean	
+	cover	boolean	The picture of the canvas in the list
+delete_frame	Throws a frame away. The person can take it back.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+screenshot	A picture of a frame, a layer or a component, to look at your work.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame	string	Id or name
+	layer	string	Only this layer
+	component	string	Id or name of a component
+	scale	number	1 if left out
+inspect_frame	What the drawn frame has in it: sizes, colours, fonts, and problems such as cut-off text or weak contrast.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+export	Writes a frame or layer to a file on this computer.
+	canvas	string	Name or path; without it the canvas that is open in front
+	frame!	string	Id of the frame, or its name
+	layer	string	
+	path!	string	Whole path that ends in .png, .pdf or .html
+	scale	number	
+list_versions	Earlier versions of a frame or component.
+	canvas	string	Name or path; without it the canvas that is open in front
+	part!	string	Id of the frame or component
+restore_version	Brings an earlier version back.
+	canvas	string	Name or path; without it the canvas that is open in front
+	part!	string	
+	version!	string	
+get_tokens	The named values and themes.
+	canvas	string	Name or path; without it the canvas that is open in front
+	as	string	list, css or tailwind
+set_tokens	Makes, changes, renames or removes tokens and themes.
+	canvas	string	Name or path; without it the canvas that is open in front
+	tokens	array	[{ "name", "value", "kind": color|opacity|radius|space|container|breakpoint|font|weight|size|line|letter, "about", "themes": { "dark": value }, "rename": new name, "delete": true }]
+	themes	array	[{ "name", "rename", "delete" }]
+list_components	The components of the canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+get_component	One component: HTML, settings, slots and where it is used.
+	canvas	string	Name or path; without it the canvas that is open in front
+	component!	string	Id or name
+create_component	Makes components: of a layer that is there, or of HTML, which is then put in a frame named Components.
+	canvas	string	Name or path; without it the canvas that is open in front
+	components!	array	[{ "name", "layer" or "html", "about", "props": [...], "code": where it lives in code }]
+update_component	Changes a component; all copies follow.
+	canvas	string	Name or path; without it the canvas that is open in front
+	component!	string	
+	name	string	
+	html	string	
+	props	array	
+	about	string	
+	code	string	
+	delete	boolean	Copies stay as they are
+	restore	boolean	Bring it back
+insert_copy	Puts a copy of a component in a frame.
+	canvas	string	Name or path; without it the canvas that is open in front
+	component!	string	
+	frame!	string	Id of the frame, or its name
+	parent	string	Layer it goes in
+	place	integer	
+	props	object	Settings: { "Label": "Buy" }
+	css	object	Such as { "position": "absolute", "left": "20px" }
+update_copy	Settings or own changes of one copy.
+	canvas	string	Name or path; without it the canvas that is open in front
+	copy!	string	Id of the copy
+	props	object	
+	css	object	
+	parts	array	[{ "id": id of a part in the component, "text", "css": {...} }]
+	reset	boolean	Everything as in the component
+	detach	boolean	Becomes ordinary layers
+import_components	Copies components from another canvas, or fetches their later changes.
+	canvas	string	Name or path; without it the canvas that is open in front
+	from!	string	Name or path of the other canvas
+	components	array	Names; all if left out
+	style	boolean	Also all tokens, themes, fonts and rules
+get_rules	The rules for design in this canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+set_rules	Writes a rule, or changes the one with this name.
+	canvas	string	Name or path; without it the canvas that is open in front
+	name!	string	
+	text!	string	Markdown; empty removes it
+save_decision	Keeps a short note about what was decided and why, for next time.
+	canvas	string	Name or path; without it the canvas that is open in front
+	text!	string	
+get_prototype	What leads where.
+	canvas	string	Name or path; without it the canvas that is open in front
+link	What happens on a layer or in a frame when the prototype plays. Read get_guide prototype first.
+	canvas	string	Name or path; without it the canvas that is open in front
+	part!	string	Id of a layer or frame
+	actions!	array	All of them; empty removes them
+upload_asset	Adds a picture; gives the address to use in HTML.
+	canvas	string	Name or path; without it the canvas that is open in front
+	path	string	A file on this computer
+	url	string	Or a web address: only when the person asked for it
+	data	string	Or base64
+	kind	string	Such as image/png, with data
+upload_font	Adds a font file; use its name in CSS.
+	canvas	string	Name or path; without it the canvas that is open in front
+	path	string	
+	google	string	Or a family of Google Fonts: only when the person asked for it
+	url	string	
+search_icons	Icons to use in a design, as SVG.
+	words!	string	
+	most	integer	20 if left out
+get_comments	What people wrote on the canvas.
+	canvas	string	Name or path; without it the canvas that is open in front
+	done	boolean	Also the closed ones
+answer_comment	Answers a comment, or closes it.
+	canvas	string	Name or path; without it the canvas that is open in front
+	comment!	string	Id
+	text	string	
+	done	boolean	

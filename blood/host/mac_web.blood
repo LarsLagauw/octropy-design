@@ -1,0 +1,152 @@
+/// The webviews: how each is made, what it is given, and what is taken from it.
+namespace design.host
+
+/// A webview as ours are. The canvas window's accepts the first click, and a test keeps nothing on disk.
+priv fn webview(h: u64, view: View, at: objc.CgRect) -> Obj needs { Cocoa, Rt, std.mem.Arena } {
+    let config = Cocoa.make(Cocoa.WKWebViewConfiguration())
+    let prefs = Cocoa.preferences(config)
+    let yes = yes_no(true)
+    Cocoa.set_value(prefs, yes, ns("allowsPictureInPictureMediaPlayback"))
+    Cocoa.set_element_fullscreen(prefs, true)
+    Cocoa.set_value(prefs, yes, ns("tabFocusesLinks"))
+    // 2: never throttled; 0: put to sleep when it cannot be seen.
+    let policy: Option<i64> = match view {
+        .Main => Option<i64>.Some(if trying(h) { 2 } else { 0 })
+        .Studio => Option<i64>.Some(2)
+        .Player => Option<i64>.None
+    }
+    if policy is .Some(p) { Cocoa.set_value(prefs, Cocoa.number_int(Cocoa.NSNumber(), p), ns("inactiveSchedulingPolicy")) }
+    let delegate = delegate_of(h)
+    Cocoa.set_scheme(config, delegate, ns("design"))
+    if view == View.Studio {
+        let contents = Cocoa.contents(config)
+        Cocoa.add_handler(contents, delegate, ns("ipc"))
+        let source = ns("window.ipc = { postMessage: s => window.webkit.messageHandlers.ipc.postMessage(s) };")
+        let script = Cocoa.autorelease(Cocoa.init_script(Cocoa.alloc(Cocoa.WKUserScript()), source, 0, true))
+        Cocoa.add_script(contents, script)
+    } else {
+        Cocoa.set_value(config, yes_no(false), ns("drawsBackground"))
+        if trying(h) { Cocoa.set_store(config, Cocoa.throwaway_store(Cocoa.WKWebsiteDataStore())) }
+    }
+    let class = if view == View.Main { Rt.class(c"OctropyDesignCanvas") ?? Cocoa.WKWebViewConfiguration() } else { Rt.class(c"WKWebView") ?? Cocoa.WKWebViewConfiguration() }
+    let made = Cocoa.init_webview(Cocoa.alloc(class), move at, config)
+    Cocoa.release(config)
+    mark(made, h)
+    if view != View.Studio { Cocoa.set_under_page(made, paper(false)) }
+    Cocoa.set_navigation(made, .Some(delegate))
+    Cocoa.set_ui(made, .Some(delegate))
+    if view == View.Main { plain_scrolling(made) }
+    made
+}
+
+/// WebKit gives every part of a frame that can scroll a layer of its own, for smooth scrolling. Here frames do not scroll, and
+/// those layers cost tens of megabytes.
+priv fn plain_scrolling(view: Obj) needs { Cocoa } {
+    let settings = Cocoa.preferences(Cocoa.configuration(view))
+    let .Some(all) = Cocoa.debug_features(Cocoa.WKPreferences()) else { return }
+    for i in 0..Cocoa.count(all) {
+        let one = Cocoa.at(all, i)
+        let name = text(Cocoa.key_of(one))
+        if name == "AsyncOverflowScrollingEnabled" || name == "AsyncFrameScrollingEnabled" {
+            Cocoa.set_feature(settings, false, one)
+        }
+    }
+}
+
+priv fn go(view: Obj, url: str) needs { Cocoa } {
+    let .Some(address) = Cocoa.url_with(Cocoa.NSURL(), ns(url)) else { return }
+    let _ = Cocoa.load(view, Cocoa.request_with(Cocoa.NSURLRequest(), address))
+}
+
+priv fn json_of(value: Option<Obj>) -> str needs { Cocoa } {
+    let .Some(v) = value else { return "null" }
+    // Fragments too: a script may give a single word or number.
+    let .Some(data) = Cocoa.json_data(Cocoa.NSJSONSerialization(), v, 4, .None) else { return "null" }
+    std.text.from_utf8_lossy(bytes_of(data))
+}
+
+priv fn ask_eval(h: u64, view: View, script: str, tag: u64) needs { Cocoa, Gcd, objc.BlockRuntime } {
+    let .Some(s) = shown(h, view) else { return }
+    let done = Cocoa.pair_block() { value, error => push(h, Event.Ran { tag: tag, result: json_of(value) }) }
+    Cocoa.evaluate_then(s.view, ns(script), done)
+    objc.once_block_release(move done)
+}
+
+priv fn studio_size(h: u64, width: f64, height: f64) needs { Cocoa, Rt } {
+    let .Some(s) = shown(h, .Studio) else { return }
+    let pool = Rt.pool_push()
+    Cocoa.set_page_zoom(s.view, 1.0)
+    Cocoa.set_frame(s.view, move rect(0.0, 0.0, width, height))
+    Cocoa.set_value(s.view, yes_no(false), ns("drawsBackground"))
+    Rt.pool_pop(pool)
+}
+
+priv fn png_of(image: Option<Obj>) -> Option<Vec<u8>> needs { Cocoa } {
+    let .Some(i) = image else { return .None }
+    let .Some(bits) = Cocoa.rep_with(Cocoa.NSBitmapImageRep(), Cocoa.tiff(i)) else { return .None }
+    // 4: PNG.
+    let .Some(data) = Cocoa.represent(bits, 4, Cocoa.dictionary(Cocoa.NSDictionary())) else { return .None }
+    .Some(bytes_of(data))
+}
+
+priv fn snapshot(h: u64, part: objc.CgRect, width: f64, tag: u64) needs { Cocoa, Rt, Gcd, objc.BlockRuntime } {
+    let .Some(s) = shown(h, .Studio) else {
+        push(h, Event.Picture { tag: tag, bytes: .None })
+        return
+    }
+    let pool = Rt.pool_push()
+    // The picture is as many dots wide as asked, also on a screen with two dots per point.
+    let dots = match Cocoa.window_of(s.view) { .Some(w) => Cocoa.scale(w), .None => 1.0 }
+    let config = Cocoa.autorelease(Cocoa.make(Cocoa.WKSnapshotConfiguration()))
+    Cocoa.set_rect(config, move part)
+    Cocoa.set_snapshot_width(config, Cocoa.number_f64(Cocoa.NSNumber(), width / dots))
+    let done = Cocoa.pair_block() { image, error => push(h, Event.Picture { tag: tag, bytes: png_of(image) }) }
+    Cocoa.take_snapshot(s.view, config, done)
+    objc.once_block_release(move done)
+    Rt.pool_pop(pool)
+}
+
+priv const PAPER: f64 = 0.75
+
+priv fn make_pdf(h: u64, part: objc.CgRect, tag: u64) needs { Cocoa, Rt, Gcd, objc.BlockRuntime } {
+    let .Some(s) = shown(h, .Studio) else {
+        push(h, Event.Picture { tag: tag, bytes: .None })
+        return
+    }
+    let pool = Rt.pool_push()
+    // WebKit makes a dot of the screen one of the PDF (1/72 inch); on paper it has to be 1/96 inch. So the page is drawn
+    // three quarters as large.
+    let now = Cocoa.frame(s.view)
+    Cocoa.set_frame(s.view, move rect(0.0, 0.0, now.size.width * PAPER, now.size.height * PAPER))
+    Cocoa.set_page_zoom(s.view, PAPER)
+    let config = Cocoa.autorelease(Cocoa.make(Cocoa.WKPDFConfiguration()))
+    Cocoa.set_rect(config, move rect(part.origin.x * PAPER, part.origin.y * PAPER, part.size.width * PAPER, part.size.height * PAPER))
+    Cocoa.set_transparent(config, true)
+    let done = Cocoa.pair_block() { data, error =>
+        let bytes = match data { .Some(d) => Option<Vec<u8>>.Some(bytes_of(d)), .None => Option<Vec<u8>>.None }
+        push(h, Event.Picture { tag: tag, bytes: bytes })
+    }
+    Cocoa.create_pdf(s.view, config, done)
+    objc.once_block_release(move done)
+    Rt.pool_pop(pool)
+}
+
+/// Answers a request that still waits; one that the page gave up is let be.
+priv fn respond(h: u64, task: u64, status: i64, kind: str, policy: str, body: [u8]) needs { Cocoa, Rt } {
+    let found = std.hot.with_box_mut<Queue, Option<(Obj, Obj)>>(h) { q => q.tasks.remove(task) }
+    let .Some((it, url)) = found else { return }
+    let pool = Rt.pool_push()
+    let headers = Cocoa.dictionary(Cocoa.NSMutableDictionary())
+    Cocoa.set_object(headers, ns(kind), ns("Content-Type"))
+    let size: str = "${body.len()}"
+    Cocoa.set_object(headers, ns(size), ns("Content-Length"))
+    Cocoa.set_object(headers, ns(policy), ns("Content-Security-Policy"))
+    Cocoa.set_object(headers, ns("no-store"), ns("Cache-Control"))
+    let answer = Cocoa.autorelease(Cocoa.init_response(Cocoa.alloc(Cocoa.NSHTTPURLResponse()), url, status, ns("HTTP/1.1"), headers))
+    Cocoa.did_respond(it, answer)
+    Cocoa.did_data(it, Cocoa.data_with(Cocoa.NSData(), body))
+    Cocoa.did_finish(it)
+    Cocoa.release(it)
+    Cocoa.release(url)
+    Rt.pool_pop(pool)
+}

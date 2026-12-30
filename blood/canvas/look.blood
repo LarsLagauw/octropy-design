@@ -1,0 +1,584 @@
+/// What the screen and agents ask about a canvas.
+namespace design.canvas
+
+/// The plain values of a part, and its name.
+fn Canvas.plain(c: Canvas, id: Id) -> Object {
+    let out = Object.new()
+    let s = c.doc.state
+    for key in s.keys(id) {
+        if key == "k" { continue }
+        let got = s.val(id, key)
+        if got is .Some(v) && v is .Json(j) { out.set(key, j.clone()) }
+    }
+    out.set("id", text("$id"))
+    out
+}
+
+/// The pages and frames, without what is in the frames.
+pub fn Canvas.outline(mut c: Canvas) -> std.json.Value {
+    let pages: Vec<std.json.Value> = []
+    for p in c.all(.None, "page") {
+        let page = c.plain(p)
+        let frames: Vec<std.json.Value> = []
+        for f in c.all(.Some(p), "frame") {
+            let frame = c.plain(f)
+            let known: Option<bool> = c.scripted.get_cloned(f)
+            let scripted = known ?? c.doc.state.holds(f, "script")
+            c.scripted.insert(f, scripted)
+            frame.set("scripted", flag(scripted))
+            frames.push(frame.value())
+        }
+        page.set("frames", list(frames))
+        pages.push(page.value())
+    }
+    let out = Object.new()
+    out.set("name", text(c.name()))
+    out.set("pages", list(pages))
+    out.set("undo", flag(c.history.can_undo()))
+    out.set("redo", flag(c.history.can_redo()))
+    out.set("statuses", c.own_list("statuses"))
+    out.set("approvers", c.own_list("approvers"))
+    out.value()
+}
+
+fn Canvas.own_list(c: Canvas, key: str) -> std.json.Value {
+    let got = c.told(key)
+    let .Some(t) = got else { return list([]) }
+    let value = try std.json.Value.parse(t)
+    match value {
+        .Ok(v) => v.clone(),
+        .Err(_) => list([]),
+    }
+}
+
+/// The first 60 letters of the words right in a part.
+fn Canvas.words_in(c: Canvas, id: Id) -> str {
+    let s = c.doc.state
+    let all = ""
+    for t in s.children(id) {
+        if s.says(t, "k", "#text") {
+            let got = s.get(t, "t")
+            if got is .Some(x) { all.push(x) }
+        }
+    }
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    for ch in all.chars() {
+        if std.text.is_whitespace(ch) {
+            gap = n > 0
+            continue
+        }
+        if gap {
+            if n >= 59 { break }
+            out.push(" ")
+            n += 1
+            gap = false
+        }
+        if n >= 60 { break }
+        std.text.push_char(mut out, ch)
+        n += 1
+    }
+    out
+}
+
+fn Canvas.layer_list(c: Canvas, id: Id, path: str, deep: u64, mut out: Vec<std.json.Value>) {
+    let s = c.doc.state
+    for kid in s.children(id) {
+        let kind = s.kind(kid)
+        if kind.starts_with("#") && kind != "#use" { continue }
+        if kind == "head" || kind == "style" || kind == "script" || kind == "br" || kind == "defs" { continue }
+        if kind == "html" || kind == "body" {
+            c.layer_list(kid, path, deep, mut out)
+            continue
+        }
+        let main: Option<Id> = Id.parse(s.get(kid, "of") ?? "")
+        let name: Option<str> = s.get(kid, "@data-o-name")
+        if name is .None { name = s.get(kid, "@data-o-component") }
+        if name is .None && main is .Some(m) { name = s.get(m, "@data-o-component") }
+        let kids: Vec<std.json.Value> = []
+        if kind != "svg" && deep <= 8 {
+            if main is .Some(m) {
+                let inner = path.clone()
+                inner.push("$kid/")
+                c.layer_list(m, inner, deep + 1, mut kids)
+            } else {
+                c.layer_list(kid, path, deep, mut kids)
+            }
+        }
+        let one = Object.new()
+        let full = path.clone()
+        full.push("$kid")
+        one.set("id", text(full))
+        one.set("tag", text(if main is .Some(_) { "copy" } else { kind }))
+        one.set("kids", list(kids))
+        if name is .Some(x) && !x.is_empty() { one.set("name", text(x)) }
+        let words = c.words_in(kid)
+        if !words.is_empty() { one.set("text", text(words)) }
+        let class: Option<str> = s.get(kid, "@class")
+        if class is .None { class = s.get(kid, "@id") }
+        if class is .Some(x) && !x.is_empty() { one.set("class", text(x)) }
+        for mark in ["hidden", "locked", "component", "group"] {
+            let key = "@data-o-"
+            key.push(mark)
+            let got: Option<str> = s.get(kid, key)
+            if got is .Some(v) { one.set(mark, text(if v.is_empty() { "1" } else { v })) }
+        }
+        out.push(one.value())
+    }
+}
+
+/// The layers of a frame, as the list beside the canvas shows them.
+pub fn Canvas.layers(c: Canvas, frame: Id) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    c.layer_list(frame, "", 0, mut out)
+    list(out)
+}
+
+/// The components: every element that says it is one, also those thrown away as long as a copy uses them.
+pub fn Canvas.components(c: Canvas) -> std.json.Value {
+    let s = c.doc.state
+    let bins = c.all(.None, "bin")
+    let nodes = s.all_parts()
+    let uses: Map<str, u64> = Map.new()
+    for n in nodes {
+        if s.says(n, "k", "#use") && s.frame_of(n) is .Some(_) {
+            let of: Option<str> = s.get(n, "of")
+            if of is .Some(m) {
+                let had: Option<u64> = uses.get_cloned(m)
+                uses.insert(m.clone(), (had ?? 0) + 1)
+            }
+        }
+    }
+    let all: Vec<(str, std.json.Value)> = []
+    for n in nodes {
+        let got: Option<str> = s.get(n, "@data-o-component")
+        let .Some(name) = got else { continue }
+        let used: Option<u64> = uses.get_cloned("$n")
+        let gone = bins.len() > 0 && s.inside(n, bins[0])
+        if gone && (used ?? 0) == 0 { continue }
+        let frame: Option<Id> = if gone { .None } else { s.frame_of(n) }
+        let page: Option<str> = .None
+        if frame is .Some(f) {
+            let up: Option<Place> = s.parent(f)
+            if up is .Some(p) && p is .In(holder) { page = .Some("$holder") }
+        }
+        let slots: Vec<std.json.Value> = []
+        let binds: Vec<std.json.Value> = []
+        for id in s.under(n) {
+            let slot: Option<str> = s.get(id, "@data-o-slot")
+            if slot is .Some(x) {
+                let one = Object.new()
+                one.set("id", text("$id"))
+                one.set("name", text(x))
+                one.set("suggest", maybe(s.get(id, "@data-o-suggest")))
+                slots.push(one.value())
+            }
+            let bind: Option<str> = s.get(id, "@data-o-bind")
+            if bind is .Some(x) {
+                let one = Object.new()
+                one.set("id", text("$id"))
+                one.set("bind", text(x))
+                binds.push(one.value())
+            }
+        }
+        let parsed = try std.json.Value.parse(s.get(n, "@data-o-props") ?? "")
+        let props: std.json.Value = match parsed {
+            .Ok(v) => v.clone(),
+            .Err(_) => list([]),
+        }
+        let one = Object.new()
+        one.set("id", text("$n"))
+        one.set("name", text(name))
+        one.set("about", maybe(s.get(n, "@data-o-about")))
+        one.set("code", maybe(s.get(n, "@data-o-code")))
+        one.set("from", maybe(s.get(n, "@data-o-from")))
+        one.set("used", count(used ?? 0))
+        one.set("gone", flag(gone))
+        let shown: Option<str> = if frame is .Some(f) { .Some("$f") } else { .None }
+        one.set("frame", maybe(shown))
+        one.set("page", maybe(page))
+        one.set("props", props)
+        one.set("slots", list(slots))
+        one.set("binds", list(binds))
+        all.push((std.text.lower(name), one.value()))
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    list([x.1.clone() for x in all])
+}
+
+/// One copy of a component: whose copy it is, its settings, and what it changed by itself.
+pub fn Canvas.copy_of(c: Canvas, copy: Id) -> std.json.Value {
+    let s = c.doc.state
+    let all = c.plain(copy)
+    let out = Object.new()
+    for i in 0..all.keys.len() {
+        let k = all.keys[i].clone()
+        if k == "of" || k == "id" || k.starts_with("p:") || k.starts_with("o:") { out.set(k, all.values[i].clone()) }
+    }
+    let filled: Vec<std.json.Value> = []
+    for kid in s.children(copy) {
+        let one = Object.new()
+        one.set("id", text("$kid"))
+        one.set("slot", maybe(s.get(kid, "@slot")))
+        one.set("of", maybe(s.get(kid, "of")))
+        filled.push(one.value())
+    }
+    out.set("filled", list(filled))
+    out.value()
+}
+
+fn Canvas.listed(c: Canvas, top: str, kind: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for home in c.all(.None, top) {
+        for t in c.all(.Some(home), kind) { out.push(c.plain(t).value()) }
+    }
+    out
+}
+
+/// The tokens and themes: `{ tokens, themes, fonts }`.
+pub fn Canvas.tokens(c: Canvas) -> std.json.Value {
+    let out = Object.new()
+    out.set("tokens", list(c.listed("tokens", "token")))
+    out.set("themes", list(c.listed("themes", "theme")))
+    out.set("fonts", list(c.listed("fonts", "font")))
+    out.value()
+}
+
+/// Rules or decisions: the short texts agents read first.
+pub fn Canvas.notes(c: Canvas, top: str, kind: str) -> std.json.Value {
+    list(c.listed(top, kind))
+}
+
+/// The comments, each with its answers.
+pub fn Canvas.comments(c: Canvas) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for home in c.all(.None, "comments") {
+        for comment in c.all(.Some(home), "comment") {
+            let one = c.plain(comment)
+            one.set("answers", list([c.plain(a).value() for a in c.all(.Some(comment), "answer")]))
+            out.push(one.value())
+        }
+    }
+    list(out)
+}
+
+fn Canvas.among_comments(c: Canvas, thing: std.json.Value, i: u64) -> bool {
+    let id: Option<Id> = Id.parse(word(thing, i) ?? "")
+    id is .Some(x) && c.doc.state.above_kind(x, "comments") is .Some(_)
+}
+
+/// Whether these things only write, change or remove comments.
+pub fn Canvas.only_comments(c: Canvas, things: [std.json.Value]) -> bool {
+    for i in 0..things.len() {
+        let what: str = word(things[i], 0) ?? ""
+        let fine = if what == "part" {
+            let kind: str = word(things[i], 2) ?? ""
+            c.among_comments(things[i], 1) && (kind == "comment" || kind == "answer")
+        } else if what == "set" || what == "bin" {
+            c.among_comments(things[i], 1)
+        } else {
+            false
+        }
+        if !fine { return false }
+    }
+    true
+}
+
+/// The letters of a text, as they are compared when looking for words.
+fn low(s: str, match_case: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let n: u32 = if match_case { ch } else { std.text.lower_char(ch) }
+        out.push(n)
+    }
+    out
+}
+
+fn letter_or_digit(c: u32) -> bool {
+    let s = ""
+    std.text.push_scalar(mut s, c)
+    for ch in s.chars() { return std.text.is_alphanumeric(ch) }
+    false
+}
+
+/// Where `wanted` stands in `text`, counted in letters.
+fn hits(text: str, wanted: Vec<u32>, match_case: bool, whole: bool) -> Vec<u64> {
+    let letters = low(text, match_case)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let m = wanted.len()
+    while m > 0 && i + m <= letters.len() {
+        let here = true
+        for k in 0..m {
+            if letters[i + k] != wanted[k] {
+                here = false
+                break
+            }
+        }
+        let edge = !whole || ((i == 0 || !letter_or_digit(letters[i - 1])) && (i + m >= letters.len() || !letter_or_digit(letters[i + m])))
+        if here && edge {
+            out.push(i)
+            i += m
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+struct Search {
+    wanted: Vec<u32>
+    kind: str
+    match_case: bool
+    whole: bool
+    page: Id
+    frame: Id
+}
+
+fn Canvas.search(c: Canvas, q: Search, id: Id, locked: bool, mut out: Vec<std.json.Value>) {
+    let s = c.doc.state
+    let kind = s.kind(id)
+    if kind == "head" || kind == "style" || kind == "script" { return }
+    let shut = locked || s.get(id, "@data-o-locked") is .Some(_) || (kind == "frame" && s.val(id, "locked") is .Some(_))
+    let what = ""
+    let found: Option<str> = .None
+    if kind == "#text" {
+        what = "text"
+        found = .Some(s.get(id, "t") ?? "")
+    } else if kind == "frame" {
+        what = "frame"
+        found = .Some(s.get(id, "name") ?? "")
+    } else {
+        what = "layer"
+        found = s.get(id, "@data-o-name")
+    }
+    if found is .Some(t) && (q.kind == "all" || q.kind == what) {
+        // Words are selected in the layer that holds them.
+        let part = id
+        if what == "text" {
+            let up: Option<Place> = s.parent(id)
+            if up is .Some(p) && p is .In(holder) { part = holder }
+        }
+        for at in hits(t, q.wanted, q.match_case, q.whole) {
+            if out.len() >= 2000 { return }
+            let one = Object.new()
+            one.set("page", text("${q.page}"))
+            one.set("frame", text("${q.frame}"))
+            one.set("id", text("$id"))
+            one.set("part", text("$part"))
+            one.set("kind", text(what))
+            one.set("text", text(t))
+            one.set("at", count(at))
+            one.set("len", count(q.wanted.len()))
+            one.set("locked", flag(shut))
+            out.push(one.value())
+        }
+    }
+    for k in s.children(id) { c.search(q, k, shut, mut out) }
+}
+
+/// Where these words stand on all pages: in texts, in names of layers and in names of frames.
+/// `kind`: "all", "text", "layer" or "frame".
+pub fn Canvas.find(c: Canvas, words: str, kind: str, match_case: bool, whole: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for page in c.all(.None, "page") {
+        for frame in c.all(.Some(page), "frame") {
+            let q = Search { wanted: low(words, match_case), kind: kind.clone(), match_case, whole, page, frame }
+            c.search(q, frame, false, mut out)
+        }
+    }
+    list(out)
+}
+
+/// What leads where in the prototype: every part with a link, by frame.
+pub fn Canvas.links(c: Canvas) -> std.json.Value {
+    let s = c.doc.state
+    let out: Vec<std.json.Value> = []
+    for page in c.all(.None, "page") {
+        for frame in c.all(.Some(page), "frame") {
+            for id in s.under(frame) {
+                let got: Option<str> = s.get(id, "@data-o-go")
+                let .Some(go) = got else { continue }
+                let parsed = try std.json.Value.parse(go)
+                let .Ok(links) = parsed else { continue }
+                let one = Object.new()
+                one.set("page", text("$page"))
+                one.set("frame", text("$frame"))
+                one.set("id", text("$id"))
+                one.set("body", flag(s.says(id, "k", "body")))
+                one.set("list", links.clone())
+                out.push(one.value())
+            }
+        }
+    }
+    list(out)
+}
+
+// ---- looking back ----
+
+/// Changes one writer made within a minute, with nothing in between, count as one version.
+struct Version_ {
+    changes: Vec<u64>
+    time: u64
+    lamport: u64
+    peer: u64
+}
+
+/// Every version there ever was, the newest first.
+fn Canvas.versions_ever(c: Canvas) -> Vec<Version_> {
+    let d = c.doc
+    let out: Vec<Version_> = []
+    let ending: Map<Id, u64> = Map.new()
+    for n in d.order {
+        let joins: Option<u64> = .None
+        if d.changes[n].deps.len() == 1 {
+            let at: Option<u64> = ending.get_cloned(d.changes[n].deps[0])
+            if at is .Some(v) {
+                let first = out[v].changes[0]
+                if out[v].peer == d.changes[n].peer && d.changes[first].who == d.changes[n].who && d.changes[n].time <= out[v].time + 60 {
+                    joins = .Some(v)
+                    let _ = ending.remove(d.changes[n].deps[0])
+                }
+            }
+        }
+        let v: u64 = out.len()
+        if joins is .Some(x) {
+            v = x
+            out[x].changes.push(n)
+        } else {
+            let changes: Vec<u64> = []
+            changes.push(n)
+            out.push(Version_ { changes, time: d.changes[n].time, lamport: d.changes[n].lamport, peer: d.changes[n].peer })
+        }
+        ending.insert(d.changes[n].last(), v)
+    }
+    out.sort_by { a, b => if a.lamport != b.lamport { b.lamport.cmp(a.lamport) } else { b.peer.cmp(a.peer) } }
+    out
+}
+
+/// The parts that a version wrote in.
+fn Canvas.touched_by(c: Canvas, v: Version_) -> Vec<Id> {
+    let s = c.doc.state
+    let seen: Set<Id> = Set.new()
+    let out: Vec<Id> = []
+    for n in v.changes {
+        let peer = c.doc.changes[n].peer
+        let counter = c.doc.changes[n].start
+        for i in 0..c.doc.changes[n].ops.len() {
+            let got: Option<Id> = match c.doc.changes[n].ops[i] {
+                .Make { up: _, pos: _ } => .Some(Id { peer, counter }),
+                .Move { part, from: _, to: _, pos: _ } => .Some(part),
+                .Set { part, key: _, val: _ } => .Some(part),
+                .Type { text, after: _, s: _ } => s.owner(text),
+                .Mark { text, runs: _, hidden: _ } => s.owner(text),
+            }
+            counter += c.doc.changes[n].ops[i].len()
+            if got is .Some(id) && s.has(id) && seen.insert(id) { out.push(id) }
+        }
+    }
+    out
+}
+
+fn Canvas.who(c: Canvas, v: Version_) -> str {
+    c.doc.changes[v.changes[0]].who.clone()
+}
+
+/// Whether a part stands in `part`, or did before it was thrown away.
+fn Canvas.belonged(c: Canvas, one: Id, part: Id) -> bool {
+    let s = c.doc.state
+    if s.inside(one, part) { return true }
+    if s.above_kind(one, "bin") is .None { return false }
+    let at = one
+    loop {
+        let was: Option<str> = s.get(at, "was")
+        if was is .Some(w) {
+            let cut: Option<u64> = try w.find(" ")
+            let id = Id.parse(w[..cut ?? w.len()].clone())
+            if id is .Some(x) && s.inside(x, part) { return true }
+        }
+        let up: Option<Place> = s.parent(at)
+        let .Some(p) = up else { return false }
+        match p {
+            .In(holder) => at = holder,
+            _ => return false,
+        }
+    }
+}
+
+/// The last versions of a frame or component: `[{ v, when, who }]`.
+pub fn Canvas.versions(c: Canvas, part: Id, most: u64) -> Vec<std.json.Value> fails { Failed } {
+    let out: Vec<std.json.Value> = []
+    for v in c.versions_ever() {
+        if out.len() >= most { break }
+        let hit = false
+        for id in c.touched_by(v) {
+            if c.belonged(id, part) {
+                hit = true
+                break
+            }
+        }
+        if !hit { continue }
+        let one = Object.new()
+        let last = c.doc.changes[v.changes[v.changes.len() - 1]].last()
+        one.set("v", text("$last"))
+        one.set("when", count(v.time))
+        one.set("who", text(c.who(v)))
+        out.push(one.value())
+    }
+    out
+}
+
+/// What happened in this canvas lately: `[{ when, who, frames: [{ id, name }] }]`.
+pub fn Canvas.changes(c: Canvas, most: u64) -> Vec<std.json.Value> fails { Failed } {
+    let s = c.doc.state
+    let out: Vec<std.json.Value> = []
+    for v in c.versions_ever() {
+        if out.len() >= most { break }
+        let seen: Set<Id> = Set.new()
+        let frames: Vec<std.json.Value> = []
+        for id in c.touched_by(v) {
+            let frame: Option<Id> = s.frame_of(id)
+            if frame is .Some(f) && c.contains(f) && seen.insert(f) {
+                let name: Option<str> = s.get(f, "name")
+                if name is .Some(x) {
+                    let one = Object.new()
+                    one.set("id", text("$f"))
+                    one.set("name", text(x))
+                    frames.push(one.value())
+                }
+            }
+        }
+        if frames.len() == 0 { continue }
+        let one = Object.new()
+        one.set("when", count(v.time))
+        one.set("who", text(c.who(v)))
+        one.set("frames", list(frames))
+        out.push(one.value())
+    }
+    out
+}
+
+/// The canvas as it was right after this version, with `part` in it.
+fn Canvas.old(c: Canvas, part: Id, version: str) -> State fails { Failed } {
+    let id = Id.parse(version)
+    let .Some(end) = id else { fail Failed { why: "no such version" } }
+    let got = c.doc.at(end)
+    let .Some(s) = got else { fail Failed { why: "no such version" } }
+    if !s.has(part) || s.get(part, "k") is .None { fail Failed { why: "It was not there yet." } }
+    s.clone()
+}
+
+/// A frame as it was then, or a part of one: its HTML, and `{ w, h, name, text }`.
+pub fn Canvas.back_then(c: Canvas, part: Id, version: str) -> (str, std.json.Value) fails { Failed } {
+    let then = c.old(part, version)?
+    let size = Object.new()
+    let w: Option<f64> = then.number(part, "w")
+    let h: Option<f64> = then.number(part, "h")
+    size.set("w", if w is .Some(x) { std.json.Value.from_f64(x) } else { .Null })
+    size.set("h", if h is .Some(x) { std.json.Value.from_f64(x) } else { .Null })
+    size.set("name", maybe(then.get(part, "name")))
+    size.set("text", maybe(then.get(part, "text")))
+    let html: str = if c.doc.state.says(part, "k", "frame") { then.html(part, false) } else { then.outer(part, false) }
+    (html, size.value())
+}

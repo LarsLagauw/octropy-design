@@ -1,0 +1,24 @@
+/// Several PDFs into one: the first page of each, one after the other. A page of paper is as large as its frame; what a system
+/// puts on a second one is empty.
+namespace design.app
+
+priv fn join(all: Vec<Vec<u8>>) -> Result<Vec<u8>, str> {
+    let total: u64 = 0
+    for one in all { total += one.len() }
+    let joined = try join_pages(all, total)
+    match move joined {
+        .Ok(b) => .Ok(b)
+        .Err(e) => .Err(pdf.format_pdf_error(e))
+    }
+}
+
+priv fn join_pages(all: Vec<Vec<u8>>, total: u64) -> Vec<u8> fails { pdf.Error } {
+    let w = pdf.Writer.new(total)
+    for one in all {
+        let doc = pdf.parse_doc(one)?
+        let pages = pdf.collect_pages(one, mut doc)?
+        pdf.append_doc_pages(mut w, one, mut doc, pages, [0])?
+    }
+    pdf.finish_pdf(mut w)?
+    std.bytes.Bytes.into_vec(w.out.clone())
+}

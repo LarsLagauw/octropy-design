@@ -1,0 +1,132 @@
+/// One turn of the program: what the system said, one event after the other. After each, what the network has to say is heard,
+/// and what changed goes to the disk and to friends.
+namespace design.app
+
+fn turn() needs { Sys, design.host.Host } {
+    let box = design.host.Host.app()
+    // Not while a turn is under way already: that one takes what waits.
+    let taken = std.hot.try_box_take<App>(box)
+    let .Some(app) = taken else { return }
+    loop {
+        let events = design.host.Host.take()
+        if events.is_empty() { break }
+        for e in move events {
+            app.handle(move e)
+            app.tend_hub()
+            app.settle()
+            app.tend_hub()
+        }
+    }
+    design.host.Host.outside(app.any_online())
+    std.hot.box_put<App>(box, move app)
+}
+
+/// Whether a canvas is open that may load from the internet.
+fn App.any_online(app: App) -> bool {
+    for o in app.canvases { if o.canvas.online() { return true } }
+    false
+}
+
+/// Looks after the line with Octropy: hears what it has to say, and asks to be called again when it is time.
+fn App.tend_hub(mut app: App) needs { Sys, design.host.Host } {
+    loop {
+        let taken = std.mem.take(mut app.hub)
+        let .Some(hub) = taken else { return }
+        let next: Option<u64> = if hub.events.is_empty() { hub.tick() } else { .None }
+        if hub.events.is_empty() {
+            app.hub = .Some(move hub)
+            app.wake_line(next)
+            return
+        }
+        let event = hub.events.remove(0) catch { std.NotFound { .. } => return }
+        app.hub = .Some(move hub)
+        app.heard(move event)
+    }
+}
+
+fn App.wake_line(mut app: App, next: Option<u64>) needs { Sys, design.host.Host } {
+    let .Some(when) = next else { return }
+    let time = std.sys.Clock.now()
+    // One is under way that comes soon enough.
+    if app.line_due > time && app.line_due <= when { return }
+    app.line_due = when
+    let tag = app.tag()
+    app.waiting.insert(tag, .Line)
+    let ms: u64 = if when > time { (when - time) / 1_000_000 + 1 } else { 1 }
+    design.host.Host.after(ms, tag)
+}
+
+fn App.handle(mut app: App, move event: design.host.Event) needs { Sys, design.host.Host } {
+    match move event {
+        .Ask { task, view, url, key, name, body } => app.serve(task, url, key, name, body)
+        .Said { text: said } => app.studio_drawn(said)
+        .Loaded { view, url } => if view == .Studio { app.studio_loaded(url) }
+        // The page may still hold a word that is being typed. If it does not answer it goes anyway.
+        .Close { view } => if view == .Player {
+            design.host.Host.close(.Player)
+        } else {
+            app.tell(object([("leave", flag(true))]))
+            let tag = app.tag()
+            app.waiting.insert(tag, .Quit)
+            design.host.Host.after(1500, tag)
+        }
+        .Menu { id } => app.tell(object([("command", text(id))]))
+        // Before the page is there it has to wait.
+        .Open { what } => if app.ready {
+            app.tell(object([("go to", text(what))]))
+        } else {
+            app.link = .Some(what.clone())
+        }
+        .Chosen { tag, paths } => app.chosen_paths(tag, paths)
+        .Colour { tag, hex } => {
+            if app.waiting.remove(tag) is .Some(w) && w is .Colour { task } {
+                design.host.Host.respond(task, 200, "application/json", "", std.bytes.of_str(maybe(hex).encode()))
+            }
+        }
+        .Picture { tag, bytes } => {
+            let result: Result<Vec<u8>, str> = match move bytes {
+                .Some(b) => .Ok(b)
+                .None => .Err("The system gave no picture.")
+            }
+            app.studio_done(tag, move result)
+        }
+        .Ran { tag, result } => app.studio_done(tag, .Ok(std.bytes.of_str(result)))
+        .Timer { tag } => {
+            let found = app.waiting.remove(tag)
+            if found is .Some(w) {
+                match w {
+                    .Quit => app.quit()
+                    .Line => app.line_due = 0
+                    .Patience { job } => app.studio_patience(job)
+                    .Idle { job } => app.studio_idle(job)
+                    .Stranger { conn } => app.stranger(conn)
+                    .Choose { .. } => ()
+                    .Colour { .. } => ()
+                }
+            }
+        }
+        .Ready { fd, write } => {
+            let taken = std.mem.take(mut app.hub)
+            let ours = false
+            if move taken is .Some(hub) {
+                ours = hub.socket_ready(fd, write)
+                app.hub = .Some(move hub)
+            }
+            if !ours { let _ = app.agent_ready(fd, write) }
+        }
+    }
+}
+
+/// The system's window for files gave its answer.
+fn App.chosen_paths(mut app: App, tag: u64, paths: Vec<str>) needs { design.host.Host } {
+    let found = app.waiting.remove(tag)
+    let .Some(w) = found else { return }
+    let .Choose { task, save } = w else { return }
+    let all: Vec<std.json.Value> = []
+    for p in paths {
+        if save { app.chosen.push(p.clone()) }
+        let to = if app.chosen.len() == 0 { std.u64.MAX } else { app.chosen.len() - 1 }
+        all.push(object([("path", text(p)), ("name", text(leaf_of(p))), ("to", count(to))]))
+    }
+    design.host.Host.respond(task, 200, "application/json", "", std.bytes.of_str(list(all).encode()))
+}

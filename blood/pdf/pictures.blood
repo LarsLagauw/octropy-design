@@ -1,0 +1,330 @@
+/// Puts the pictures of a PDF on the page: those of their own and those written inside the content.
+namespace design.pdf
+
+/// A picture as a PDF describes it, wherever it stands.
+struct Drawn {
+    spec: Spec
+    data: Unpacked
+    alpha: Option<Alpha>
+}
+
+fn Spec.blank() -> Spec {
+    Spec { w: 0, h: 0, bits: 8, space: GRAY, decode: [], stencil: false, key: [], smooth: false }
+}
+
+/// Whether the picture would be seen at all, and through which clip.
+fn Interp.place(it: Interp, gs: State) -> Option<u64> {
+    let b = Box4.empty()
+    for x in [0.0f64, 1.0] {
+        for y in [0.0f64, 1.0] {
+            let p = gs.ctm.apply(x, y)
+            b.add(p.0, p.1)
+        }
+    }
+    it.svg.needs(gs.clip, b)
+}
+
+/// A mask of a picture (`SMask`, or a stencil as `Mask`).
+fn Interp.alpha(mut it: Interp, mask: pdf.ObjId, stencil: bool) -> Option<Alpha> {
+    let spec = Spec.blank()
+    spec.w = (it.src.num_of(mask, "Width") ?? 0.0).to_u64()
+    spec.h = (it.src.num_of(mask, "Height") ?? 0.0).to_u64()
+    spec.bits = (it.src.num_of(mask, "BitsPerComponent") ?? 8.0).to_u64()
+    spec.decode = it.src.nums_of(mask, "Decode")
+    spec.stencil = stencil
+    let got = it.src.unpack(mask)
+    let .Some(data) = got else { return .None }
+    let plain = plain_data(mut it.src, data, spec)
+    let .Some(bytes) = plain else { return .None }
+    alpha_of(spec, bytes)
+}
+
+/// The samples of a picture that is not left in a format of its own.
+fn plain_data(mut s: Src, data: Unpacked, spec: Spec) -> Option<Vec<u8>> {
+    if data.image == "" { return .Some(data.bytes.clone()) }
+    if data.image == "JPXDecode" {
+        let decoded = jpx(data.bytes.view_of(), mut s.left)
+        let .Some(r) = decoded else { return .None }
+        if r.parts != 1 || r.w != spec.w || r.h != spec.h || spec.bits != 8 { return .None }
+        return .Some(r.samples.clone())
+    }
+    // Unpacking a scan counts against the page's allowance, however often the page draws it.
+    let cost = least(spec.w, 100_000) * least(spec.h, 100_000) / 2
+    if cost > s.left { return .None }
+    s.left -= cost
+    if data.image == "CCITTFaxDecode" || data.image == "CCF" {
+        let how = Fax.plain(spec.w, spec.h)
+        if data.parms is .Some(p) { how.read(mut s, p) }
+        return fax(data.bytes.view_of(), how, spec.h)
+    }
+    if data.image == "JBIG2Decode" {
+        let globals: Vec<u8> = []
+        if data.parms is .Some(p) {
+            let shared = s.get(p, "JBIG2Globals")
+            if shared is .Some(g) {
+                let got = s.stream(g)
+                if got is .Some(x) { globals = x.clone() }
+            }
+        }
+        return jbig2(globals.view_of(), data.bytes.view_of(), spec.w, spec.h)
+    }
+    .None
+}
+
+/// `Do` on a picture.
+fn Interp.image(mut it: Interp, x: pdf.ObjId, gs: State, resources: Option<pdf.ObjId>) {
+    let need = it.place(gs)
+    let .Some(clip) = need else { return }
+    let spec = Spec.blank()
+    spec.w = (it.src.num_of(x, "Width") ?? 0.0).to_u64()
+    spec.h = (it.src.num_of(x, "Height") ?? 0.0).to_u64()
+    spec.bits = (it.src.num_of(x, "BitsPerComponent") ?? 8.0).to_u64()
+    spec.stencil = it.src.flag(x, "ImageMask")
+    spec.smooth = it.src.flag(x, "Interpolate")
+    spec.decode = it.src.nums_of(x, "Decode")
+    let got = it.src.unpack(x)
+    let .Some(data) = got else { return }
+    let drawn = Drawn { spec, data: data.clone(), alpha: .None }
+    // JPEG 2000 says itself how large it is and what it holds; no browser can be counted on to show it.
+    let inside: Option<Raster> = .None
+    if drawn.data.image == "JPXDecode" {
+        let decoded = jpx(drawn.data.bytes.view_of(), mut it.src.left)
+        let .Some(r) = decoded else { return }
+        drawn.spec.w = r.w
+        drawn.spec.h = r.h
+        drawn.spec.bits = 8
+        drawn.spec.stencil = false
+        drawn.data = Unpacked { bytes: r.samples.clone(), image: "", parms: .None }
+        inside = .Some(r.clone())
+    }
+    if !drawn.spec.stencil {
+        let cs = it.src.get(x, "ColorSpace")
+        if cs is .Some(c) { drawn.spec.space = read_space(mut it.src, mut it.colors, c, resources, 0) }
+        if drawn.data.image == "DCTDecode" || drawn.data.image == "DCT" { drawn.spec.decode = [] }
+        if inside is .Some(r) {
+            drawn.spec.decode = []
+            if cs is .None || it.colors.size(drawn.spec.space) != r.parts {
+                drawn.spec.space = if r.parts == 1 { GRAY } else if r.parts == 4 { CMYK } else { RGB }
+            }
+            if r.alpha.len() > 0 && (it.src.num_of(x, "SMaskInData") ?? 0.0) > 0.0 { drawn.alpha = .Some(Alpha { w: r.w, h: r.h, values: r.alpha.clone() }) }
+        }
+        let soft = it.src.get(x, "SMask")
+        if drawn.alpha is .Some(_) {
+        } else if soft is .Some(m) {
+            drawn.alpha = it.alpha(m, false)
+        } else {
+            let mask = it.src.get(x, "Mask")
+            if mask is .Some(m) {
+                if it.src.is_dict(m) {
+                    drawn.alpha = it.alpha(m, true)
+                } else {
+                    drawn.spec.key = it.src.nums(m)
+                }
+            }
+        }
+    }
+    it.draw(drawn, gs, clip)
+}
+
+fn Interp.draw(mut it: Interp, drawn: Drawn, gs: State, clip: u64) {
+    let made: Option<Picture> = .None
+    if drawn.spec.stencil {
+        let plain = plain_data(mut it.src, drawn.data, drawn.spec)
+        let .Some(bytes) = plain else { return }
+        let colour = it.colour_of_stencil(gs)
+        made = painted(drawn.spec, bytes, colour)
+    } else if drawn.data.image == "CCITTFaxDecode" || drawn.data.image == "CCF" || drawn.data.image == "JBIG2Decode" {
+        let plain = plain_data(mut it.src, drawn.data, drawn.spec)
+        let .Some(bytes) = plain else { return }
+        made = picture(it.colors, drawn.spec, Unpacked { bytes: bytes.clone(), image: "", parms: .None }, drawn.alpha)
+    } else {
+        made = picture(it.colors, drawn.spec, drawn.data, drawn.alpha)
+    }
+    if made is .Some(p) { it.emit(p, gs, clip) }
+}
+
+fn Interp.colour_of_stencil(it: Interp, gs: State) -> (f64, f64, f64) {
+    if it.colors.spaces[gs.fill.space] is .Pattern(base) {
+        if base is .None { return (0.0, 0.0, 0.0) }
+    }
+    it.colour(gs.fill)
+}
+
+/// The `<image>` of a picture: it lies in the unit square, its first line at the top.
+fn Interp.emit(mut it: Interp, p: Picture, gs: State, clip: u64) {
+    let w = p.w.to_f64()
+    let h = p.h.to_f64()
+    let m = gs.ctm.then(Mat.of(1.0 / w, 0.0, 0.0, -1.0 / h, 0.0, 1.0))
+    let upright = m.upright() && m.a > 0.0 && m.d > 0.0
+    let place = if upright {
+        "x=\"${short(m.e)}\" y=\"${short(m.f)}\" width=\"${short(m.a * w)}\" height=\"${short(m.d * h)}\" preserveAspectRatio=\"none\""
+    } else {
+        "width=\"${p.w}\" height=\"${p.h}\" preserveAspectRatio=\"none\" transform=\"${matrix_text(m)}\""
+    }
+    let more = ""
+    if gs.fill.alpha < 1.0 { more.push(" opacity=\"${short(gs.fill.alpha)}\"") }
+    // Few large dots are meant to stay dots unless the file asks to smooth them.
+    if !p.smooth && std.f64.hypot(m.a, m.b) > 3.0 { more.push(" style=\"image-rendering:pixelated\"") }
+    if p.mask != "" {
+        let id = it.svg.id()
+        let area = if upright {
+            "x=\"${short(m.e)}\" y=\"${short(m.f)}\" width=\"${short(m.a * w)}\" height=\"${short(m.d * h)}\""
+        } else {
+            "x=\"0\" y=\"0\" width=\"${p.w}\" height=\"${p.h}\""
+        }
+        it.svg.define("<mask id=\"m$id\" maskUnits=\"userSpaceOnUse\" $area><image $area preserveAspectRatio=\"none\" href=\"${p.mask}\"/></mask>")
+        more.push(" mask=\"url(#m$id)\"")
+    }
+    it.svg.put("<image $place$more href=\"${p.uri}\"/>", wrap_of(gs, clip))
+}
+
+/// `BI … ID … EI`: a picture written inside the content.
+fn Interp.inline_image(mut it: Interp, mut scan: Scan, code: [u8], mut st: Stream) {
+    let keys: Vec<str> = []
+    let values: Vec<Val> = []
+    loop {
+        match scan.next(code) {
+            .Eof => return,
+            .Op(o) => if o == "ID" { break },
+            .Val(v) => {
+                if v is .Name(k) {
+                    match scan.next(code) {
+                        .Val(x) => if keys.len() < 40 {
+                            keys.push(k.clone())
+                            values.push(x.clone())
+                        },
+                        .Op(o) => if o == "ID" { break },
+                        _ => return,
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    // One space, or a line end, stands before the data.
+    if scan.at < code.len() && code[scan.at] == '\r' && scan.at + 1 < code.len() && code[scan.at + 1] == '\n' {
+        scan.at += 2
+    } else if scan.at < code.len() && is_space(code[scan.at]) {
+        scan.at += 1
+    }
+    let spec = Spec.blank()
+    spec.w = least(number_of(keys, values, "W", "Width", 0.0).to_u64(), 100_000)
+    spec.h = least(number_of(keys, values, "H", "Height", 0.0).to_u64(), 100_000)
+    spec.bits = least(number_of(keys, values, "BPC", "BitsPerComponent", 8.0).to_u64(), 32)
+    spec.stencil = entry_of(keys, values, "IM", "ImageMask") is .Some(.Bool(true))
+    spec.smooth = entry_of(keys, values, "I", "Interpolate") is .Some(.Bool(true))
+    if spec.stencil { spec.bits = 1 }
+    let numbers = entry_of(keys, values, "D", "Decode")
+    if numbers is .Some(.Arr(items)) {
+        for x in items { spec.decode.push(x.num() ?? 0.0) }
+    }
+    let cs = entry_of(keys, values, "CS", "ColorSpace")
+    if cs is .Some(space) { spec.space = it.inline_space(space, st.resources) }
+    let filters: Vec<str> = []
+    let filter = entry_of(keys, values, "F", "Filter")
+    if filter is .Some(f) {
+        if f is .Name(n) { filters.push(n.clone()) }
+        if f is .Arr(items) {
+            for x in items { filters.push(x.name() ?? "") }
+        }
+    }
+    let from = scan.at
+    let end: u64 = from
+    let known = number_of(keys, values, "L", "Length", -1.0)
+    let samples = (spec.w * spec.bits * (if spec.stencil { 1 } else { it.colors.size(spec.space) }) + 7) / 8
+    if known >= 0.0 {
+        end = from + least(known.to_u64(), code.len() - from)
+    } else if filters.len() == 0 && samples < 1_000_000 {
+        end = from + least(samples * spec.h, code.len() - from)
+    } else {
+        end = end_of_inline(code, from)
+    }
+    let raw = code[from..end].to_vec()
+    scan.at = after_ei(code, end)
+    if it.hidden > 0 || filters.len() > 4 { return }
+    let need = it.place(st.gs)
+    let .Some(clip) = need else { return }
+    let got = it.src.unwrap(move raw, filters, [])
+    let .Some(data) = got else { return }
+    let bytes = data.clone()
+    let parms = entry_of(keys, values, "DP", "DecodeParms")
+    if parms is .Some(p) {
+        let how = p.clone()
+        if how is .Arr(items) && items.len() > 0 { how = items[items.len() - 1].clone() }
+        if bytes.image == "" {
+            let predictor = how.number("Predictor", 1.0)
+            if predictor > 1.0 {
+                let plain = unpredict(bytes.bytes.view_of(), predictor.to_u64(), how.number("Colors", 1.0).to_u64(), how.number("BitsPerComponent", 8.0).to_u64(), how.number("Columns", 1.0).to_u64())
+                let .Some(x) = plain else { return }
+                bytes.bytes = x.clone()
+            }
+        } else if bytes.image == "CCF" || bytes.image == "CCITTFaxDecode" {
+            let options = Fax.plain(spec.w, spec.h)
+            options.k = how.number("K", 0.0).to_i64()
+            options.columns = how.number("Columns", 1728.0).to_u64()
+            options.black_one = how.entry("BlackIs1") is .Some(.Bool(true))
+            options.aligned = how.entry("EncodedByteAlign") is .Some(.Bool(true))
+            let decoded = fax(bytes.bytes.view_of(), options, spec.h)
+            let .Some(x) = decoded else { return }
+            bytes = Unpacked { bytes: x.clone(), image: "", parms: .None }
+        }
+    }
+    it.draw(Drawn { spec, data: bytes, alpha: .None }, st.gs, clip)
+}
+
+fn Val.number(v: Val, key: str, other: f64) -> f64 {
+    if v.entry(key) is .Some(x) { return x.num() ?? other }
+    other
+}
+
+fn entry_of(keys: Vec<str>, values: Vec<Val>, short: str, long: str) -> Option<Val> {
+    for i in 0..keys.len() {
+        if keys[i] == short || keys[i] == long { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+fn number_of(keys: Vec<str>, values: Vec<Val>, short: str, long: str, other: f64) -> f64 {
+    let found = entry_of(keys, values, short, long)
+    if found is .Some(.Num(n)) { return n }
+    other
+}
+
+fn Interp.inline_space(mut it: Interp, space: Val, resources: Option<pdf.ObjId>) -> u64 {
+    if space is .Name(n) {
+        if n == "G" { return GRAY }
+        if n == "RGB" { return RGB }
+        if n == "CMYK" { return CMYK }
+        return it.space_named(resources, n)
+    }
+    if space is .Arr(items) && items.len() >= 4 {
+        // [/I base high table]
+        let base = it.inline_space(items[1].clone(), resources)
+        let high = (items[2].num() ?? 0.0).to_u64()
+        let table: Vec<u8> = []
+        if items[3] is .Str(t) { table = t.clone() }
+        return it.colors.add(.Indexed { base, high: least(high, 255), table })
+    }
+    GRAY
+}
+
+/// Where the data of an inline picture ends: at an `EI` that stands by itself.
+fn end_of_inline(code: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 2 <= code.len() {
+        if code[i] == 'E' && code[i + 1] == 'I' && (i == from || is_space(code[i - 1]) || code[i - 1] == '>') && (i + 2 == code.len() || is_space(code[i + 2]) || is_delimiter(code[i + 2])) {
+            return if i > from && is_space(code[i - 1]) { i - 1 } else { i }
+        }
+        i += 1
+    }
+    code.len()
+}
+
+fn after_ei(code: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 2 <= code.len() {
+        if code[i] == 'E' && code[i + 1] == 'I' { return i + 2 }
+        i += 1
+    }
+    code.len()
+}

@@ -117,7 +117,8 @@
         if (!p.kids) continue
         const kids = p.kids.map(k => 'text' in k ? document.createTextNode(k.text ?? '') : at(k.id) ?? make(k.html ?? '', el)).filter(Boolean), stay = new Set(kids)
         // What a script of the frame made itself has no id: that stays.
-        for (const n of [...el.childNodes]) if (!stay.has(n) && (n.nodeType !== 1 || n.dataset.o)) n.remove()
+        for (const n of [...el.childNodes]) if (!stay.has(n) && (n.nodeType !== 1 || n.dataset.o || el.typed)) n.remove()
+        el.typed = false
         let last = null
         for (const k of kids) { const next = last ? last.nextSibling : el.firstChild; if (next !== k) el.insertBefore(k, next); last = k }
       }
@@ -308,6 +309,8 @@
     const result = { id: el.dataset.o, same: el.innerHTML === start, empty: !el.textContent.trim() && !el.querySelector('img,svg'), h: el.offsetHeight, w: el.offsetWidth }
     for (const k of el.querySelectorAll('*')) { if (!k.getAttribute('style')) k.removeAttribute('style'); if (k.localName === 'span' && !k.attributes.length) k.replaceWith(...k.childNodes) }
     for (const k of el.querySelectorAll('[data-o]')) seen.has(k.dataset.o) ? k.removeAttribute('data-o') : seen.add(k.dataset.o)
+    // What the browser made while typing has no id of its own. It gives way to what comes back from the canvas.
+    if (!result.same) for (const k of [el, ...el.querySelectorAll('*')]) k.typed = true
     return { ...result, html: el.innerHTML }
   }
   document.addEventListener('selectionchange', say)

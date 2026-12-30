@@ -1,0 +1,392 @@
+/// `/do/…`: what the page asks the program to do. The same names as the page uses (web/*.js).
+namespace design.app
+
+priv fn part_id(ask: std.json.Value, key: str) -> design.canvas.Id fails { design.canvas.Failed } {
+    design.canvas.Id.parse(word(ask, key)) ?? fail design.canvas.failed("no such part")
+}
+
+priv fn number_of(t: str) -> u64 fails { design.canvas.Failed } {
+    let n: Option<u64> = try std.num.parse_u64(t)
+    n ?? fail design.canvas.failed("that canvas is not open")
+}
+
+/// Writes a file whole or not at all.
+priv fn write_file(path: str, move bytes: Vec<u8>) needs { Sys } fails { design.canvas.Failed } {
+    // `write` keeps the rights of a file that is there, and lets only its owner read a new one. A file that somebody asked for
+    // gets the usual ones, so it is made first.
+    let new = !there(path)
+    if new {
+        let made = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o666)
+        match move made {
+            .Ok(fd) => std.sys.Fs.close(move fd) catch { std.sys.IoError { .. } => () }
+            .Err(e) => fail design.canvas.io_failed(e)
+        }
+    }
+    let written = try std.sys.Fs.write(path, bytes)
+    if written is .Err(e) {
+        if new { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () } }
+        fail design.canvas.io_failed(e)
+    }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { Sys } fails { design.canvas.Failed } {
+    let read = try std.sys.Fs.read(path)
+    match move read {
+        .Ok(b) => b
+        .Err(e) => fail design.canvas.io_failed(e)
+    }
+}
+
+/// What goes back to the page: nothing.
+priv fn done_quietly() -> std.json.Value { .Null }
+
+fn App.act(mut app: App, what: str, body: Vec<u8>, name: str) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    // A file that was made, to a place that the person chose; in a folder it needs a name.
+    if what.starts_with("write/") {
+        let n = number_of(what[6..])?
+        if n >= app.chosen.len() { fail design.canvas.failed("nobody chose that place") }
+        let to: str = app.chosen[n].clone()
+        let to: str = if name.len() == 0 { to } else { free(to, name) }
+        write_file(to, body.clone())?
+        return text(to)
+    }
+    if what == "pdf" { return design.pdf.read(body, 50)? }
+    if what.starts_with("font/") {
+        let i = app.at(number_of(what[5..])?)?
+        return take_font(mut app.canvases[i].canvas, name, body)?
+    }
+    // A picture or font comes as its bytes; everything else as JSON.
+    if what.starts_with("asset/") {
+        let i = app.at(number_of(what[6..])?)?
+        let kept = app.canvases[i].canvas.keep(name, body)?
+        return text("asset:$kept")
+    }
+    let ask = parsed_bytes(body)
+    let c = whole(ask, "c") ?? std.u64.MAX
+    // What changes a canvas by another way than `edit`.
+    if what == "rewrite" || what == "restore" || what == "rename-token" || what == "import" || what == "setting" {
+        let _ = app.may(c, [list([text("set")])])?
+    }
+    match what {
+        "open" => app.open_answer(ask)?
+        "close" => {
+            app.shut(c)
+            done_quietly()
+        }
+        "edit" => app.edit_answer(c, ask)?
+        "as-one" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.as_one(yes(ask, "on"))
+            done_quietly()
+        }
+        // Another canvas, without showing it: its components to choose from, and its frames.
+        "peek" => {
+            let path = maybe_word(ask, "path") ?? fail design.canvas.failed("from where?")
+            let from = app.open(path)?
+            let i = app.at(from)?
+            let all = app.canvases[i].canvas.components()
+            let outline = app.canvases[i].canvas.outline()
+            let frames: Vec<std.json.Value> = []
+            for p in things(outline, "pages") {
+                for f in things(p, "frames") { frames.push(f.clone()) }
+            }
+            object([("c", count(from)), ("all", all), ("frames", list(frames))])
+        }
+        // A rule or another short text as it was.
+        "then" => {
+            let i = app.at(c)?
+            let (_, value) = app.canvases[i].canvas.back_then(part_id(ask, "id")?, word(ask, "v"))?
+            value
+        }
+        "import" => {
+            let path = maybe_word(ask, "path") ?? fail design.canvas.failed("from where?")
+            let from = app.open(path)?
+            let wanted: Vec<str> = []
+            for n in things(ask, "names") { if n.as_str() is .Some(s) { wanted.push(s) } }
+            let only: Option<Vec<str>> = if at(ask, "names") == .Null { .None } else { .Some(wanted) }
+            app.import(from, c, only, false, yes(ask, "style"), "me")?
+        }
+        "icons" => {
+            let words = std.text.split_whitespace(std.text.lower(word(ask, "words")))
+            list(app.icons(words, 200))
+        }
+        "notes" => {
+            let i = app.at(c)?
+            let rules = app.canvases[i].canvas.notes("rules", "rule")
+            let decisions = app.canvases[i].canvas.notes("decisions", "decision")
+            let changes = app.canvases[i].canvas.changes(60)?
+            object([("rules", rules), ("decisions", decisions), ("changes", list(changes)), ("me", text(app.canvases[i].canvas.my_name()))])
+        }
+        // The line that connects an agent.
+        "agent-line" => text(std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" })
+        "undo" | "redo" => {
+            let _ = app.may(c, [])?
+            let i = app.at(c)?
+            app.canvases[i].canvas.undo(what == "redo")?
+        }
+        "comments" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.comments()
+        }
+        "wake" | "add" | "answer" | "remove" | "rename-me" | "shares" | "share" | "accept" | "decline" | "here" => app.people(what, ask)?
+        "layers" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.layers(part_id(ask, "frame")?)
+        }
+        "html" => app.html_of(c, ask)?
+        "rewrite" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.rewrite(part_id(ask, "id")?, kept(word(ask, "html")), "me")?
+        }
+        "components" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.components()
+        }
+        "copy" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.copy_of(part_id(ask, "id")?)
+        }
+        // The part at the top that holds tokens, themes or fonts. Made without a step to undo.
+        "top" => {
+            let kind = word(ask, "kind")
+            let kinds: Vec<str> = ["tokens", "themes", "fonts", "settings", "comments", "rules", "decisions"]
+            if !kinds.contains(kind) { fail design.canvas.failed("what?") }
+            let i = app.at(c)?
+            let top = app.canvases[i].canvas.home(kind)?
+            text("$top")
+        }
+        "find" => {
+            let i = app.at(c)?
+            let kind: str = maybe_word(ask, "kind") ?? "all"
+            app.canvases[i].canvas.find(word(ask, "words"), kind, yes(ask, "case"), yes(ask, "whole"))
+        }
+        "versions" => {
+            let i = app.at(c)?
+            list(app.canvases[i].canvas.versions(part_id(ask, "id")?, 50)?)
+        }
+        "restore" => {
+            let i = app.at(c)?
+            let part = part_id(ask, "id")?
+            let step = list([text("back"), text("$part"), at(ask, "v")])
+            app.canvases[i].canvas.edit([step], "me")?
+        }
+        "families" => families()
+        "computer-font" => {
+            let i = app.at(c)?
+            from_computer(mut app.canvases[i].canvas, word(ask, "name"))?
+        }
+        // The only two things that go to the internet, and only when asked for by name.
+        "google-font" => {
+            let axes: str = maybe_word(ask, "axes") ?? "wght@400;700"
+            let i = app.at(c)?
+            google_into(mut app.canvases[i].canvas, app.keep, word(ask, "name"), axes)?
+        }
+        "me" => {
+            let name = word(ask, "name")
+            for i in 0..app.canvases.len() { app.canvases[i].canvas.call_me(name) }
+            app.me = name
+            done_quietly()
+        }
+        "outline" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.outline()
+        }
+        "who" => text(app.me)
+        "links" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.links()
+        }
+        "play" => {
+            design.host.Host.open_player(NAME, "${HOME}play?${word(ask, "with")}")
+            done_quietly()
+        }
+        "player" => {
+            if word(ask, "do") == "full" { design.host.Host.fullscreen() } else { design.host.Host.close(.Player) }
+            done_quietly()
+        }
+        // In the person's own browser.
+        "web" => {
+            open_web(word(ask, "url"))?
+            done_quietly()
+        }
+        "tokens" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.tokens()
+        }
+        "rename-token" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.rename_token(part_id(ask, "id")?, word(ask, "name"), "me")?
+        }
+        "files" => {
+            if yes(ask, "home") { design.host.Host.title(NAME) }
+            app.files(things(ask, "also"))
+        }
+        "new" => {
+            make_folder(app.home)?
+            let title: str = maybe_word(ask, "name") ?? "Untitled"
+            let path = free(app.home, "$title.design")
+            let canvas = design.canvas.Canvas.open(path)?
+            canvas.close()
+            text(path)
+        }
+        "rename" | "duplicate" | "trash" => {
+            let path = maybe_word(ask, "path") ?? fail design.canvas.failed("which file?")
+            app.file(what, path, word(ask, "name"))?
+        }
+        // For links: the name of a canvas that stays, where it is, and where a part of it stands.
+        "name" => {
+            let i = app.at(c)?
+            if app.canvases[i].canvas.id().is_none() { app.canvases[i].canvas.set_id(random())? }
+            maybe(app.canvases[i].canvas.id())
+        }
+        "where" => {
+            let wanted = maybe_word(ask, "id") ?? fail design.canvas.failed("which?")
+            maybe(app.where_is(wanted))
+        }
+        "stands" => {
+            let i = app.at(c)?
+            let (first, _) = cut(word(ask, "id"), "/")
+            let part = design.canvas.Id.parse(first) ?? fail design.canvas.failed("no such part")
+            let frame = app.canvases[i].canvas.frame_of(part) ?? fail design.canvas.failed("it stands nowhere")
+            let (page, _) = app.canvases[i].canvas.stands(frame)?
+            object([("frame", text("$frame")), ("page", text("$page"))])
+        }
+        // Statuses of its own, and who may approve.
+        "setting" => {
+            let key = word(ask, "key")
+            if key != "statuses" && key != "approvers" { fail design.canvas.failed("no such setting") }
+            let i = app.at(c)?
+            let value = at(ask, "value").encode()
+            let set: Option<str> = if value.len() > 2 && value != "null" { .Some(value) } else { .None }
+            app.canvases[i].canvas.setting(key, set)?
+            object([("outline", app.canvases[i].canvas.outline())])
+        }
+        "online" => {
+            let i = app.at(c)?
+            app.canvases[i].canvas.allow(yes(ask, "on"))?
+            done_quietly()
+        }
+        "theme" => {
+            design.host.Host.theme(word(ask, "look"), yes(ask, "dark"))
+            done_quietly()
+        }
+        "window" => {
+            design.host.Host.window(word(ask, "what"))
+            done_quietly()
+        }
+        "menus" => {
+            design.host.Host.menus(ask, NAME, VERSION)
+            done_quietly()
+        }
+        "ready" => {
+            app.now_ready(ask)
+            done_quietly()
+        }
+        "say" => {
+            app.line(std.text.from_utf8_lossy(body))
+            done_quietly()
+        }
+        "quit" => {
+            app.quit()
+            done_quietly()
+        }
+        _ => fail design.canvas.failed("$what?")
+    }
+}
+
+priv fn open_web(url: str) needs { design.host.Host } fails { design.canvas.Failed } {
+    let good = url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+    let spaced = url.contains(" ") || url.contains("\n") || url.contains("\t") || url.contains("\r")
+    if !good || spaced { fail design.canvas.failed("That is no web address.") }
+    design.host.Host.open_web(url)
+}
+
+/// The page is there and drawn.
+fn App.now_ready(mut app: App, ask: std.json.Value) needs { Sys, design.host.Host } {
+    app.ready = true
+    app.line("READY ${(std.sys.Clock.now() - app.started) / 1_000_000} ${ask.encode()}")
+    if app.link is .Some(link) {
+        app.tell(object([("go to", text(link))]))
+        app.link = .None
+    }
+    if app.trying is .Some(script) {
+        let read = try std.sys.Fs.read(script)
+        if read is .Ok(b) { design.host.Host.eval(.Main, std.text.from_utf8_lossy(b)) }
+    }
+}
+
+fn App.quit(mut app: App) needs { Sys, design.host.Host } {
+    for i in 0..app.canvases.len() {
+        app.canvases[i].canvas.sync() catch { design.canvas.Failed { .. } => () }
+    }
+    design.host.Host.quit()
+}
+
+fn App.open_answer(mut app: App, ask: std.json.Value) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let asked = maybe_word(ask, "path")
+    let path: str = match asked {
+        .Some(p) => p.clone()
+        .None => match app.first {
+            .Some(f) => f.clone()
+            .None => return .Null
+        }
+    }
+    // Only the program itself may be started with a file that is not there yet.
+    if asked.is_some() && !there(path) { fail design.canvas.failed("$path is not there any more.") }
+    let c = app.open(path)?
+    app.front = .Some(c)
+    let i = app.at(c)?
+    let outline = app.canvases[i].canvas.outline()
+    design.host.Host.title(word(outline, "name"))
+    let online = app.canvases[i].canvas.online()
+    object([("c", count(c)), ("picture", flag(there(app.picture(absolute(path))))), ("path", text(path)), ("outline", outline), ("online", flag(online))])
+}
+
+fn App.edit_answer(mut app: App, c: u64, ask: std.json.Value) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let written = kept(at(ask, "things").encode())
+    let value = parsed(written)
+    if !value.is_array() { fail design.canvas.failed("nothing to do") }
+    let steps = each(value)
+    if !app.may(c, steps)? { return object([("made", list([])), ("changed", parsed("{}"))]) }
+    // Out of another canvas: its pictures come along.
+    app.bring(c, written, maybe_word(ask, "from"))?
+    let i = app.at(c)?
+    let done = app.canvases[i].canvas.edit(steps, "me")?
+    // From the window of a prototype: the canvas has to hear it too.
+    if yes(ask, "tell") { app.tell(object([("c", count(c)), ("changed", at(done, "changed"))])) }
+    done
+}
+
+fn App.html_of(mut app: App, c: u64, ask: std.json.Value) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let asked = word(ask, "id")
+    if asked.contains("/") {
+        if app.canvases[i].canvas.within(asked) is .Some(html) { return text(html) }
+    }
+    let part = part_id(ask, "id")?
+    // `whole`: a file that needs nothing else, with its pictures and fonts in it.
+    if yes(ask, "whole") { return text(app.canvases[i].canvas.whole(part)) }
+    // `source`: to change, and to give back.
+    if yes(ask, "source") { return text(app.canvases[i].canvas.source(part)) }
+    if app.canvases[i].canvas.frame_of(part) == .Some(part) { return text(app.canvases[i].canvas.page(part, false, "")) }
+    text(app.canvases[i].canvas.outer(part, false))
+}
+
+/// The canvas with this name: known from sharing, open, or one of those in our folder.
+fn App.where_is(mut app: App, wanted: str) -> Option<str> needs { Sys } {
+    if app.shares.place(wanted) is .Some(p) {
+        if there(p) { return .Some(p.clone()) }
+    }
+    for i in 0..app.canvases.len() {
+        if app.canvases[i].canvas.id() == .Some(wanted.clone()) { return .Some(app.canvases[i].canvas.path.clone()) }
+    }
+    for path in canvases_in(app.home) {
+        let opened = try design.canvas.Canvas.open(path)
+        if opened is .Ok(c) {
+            let found = c.id() == .Some(wanted.clone())
+            c.close()
+            if found { return .Some(path.clone()) }
+        }
+    }
+    .None
+}

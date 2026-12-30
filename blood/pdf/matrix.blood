@@ -1,0 +1,86 @@
+/// The matrices of PDF: `[a b c d e f]`, a point goes to `(a x + c y + e, b x + d y + f)`.
+namespace design.pdf
+
+@derive(Copy)
+struct Mat {
+    a: f64
+    b: f64
+    c: f64
+    d: f64
+    e: f64
+    f: f64
+}
+
+fn Mat.one() -> Mat {
+    Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+fn Mat.of(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Mat {
+    Mat { a, b, c, d, e, f }
+}
+
+/// From six numbers; anything else is no change.
+fn Mat.from(n: Vec<f64>) -> Mat {
+    if n.len() < 6 { return Mat.one() }
+    Mat.of(n[0], n[1], n[2], n[3], n[4], n[5])
+}
+
+fn Mat.apply(m: Mat, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+/// First `inner`, then `m`.
+fn Mat.then(m: Mat, inner: Mat) -> Mat {
+    Mat {
+        a: m.a * inner.a + m.c * inner.b,
+        b: m.b * inner.a + m.d * inner.b,
+        c: m.a * inner.c + m.c * inner.d,
+        d: m.b * inner.c + m.d * inner.d,
+        e: m.a * inner.e + m.c * inner.f + m.e,
+        f: m.b * inner.e + m.d * inner.f + m.f,
+    }
+}
+
+fn Mat.det(m: Mat) -> f64 {
+    m.a * m.d - m.b * m.c
+}
+
+fn Mat.inverse(m: Mat) -> Option<Mat> {
+    let d = m.det()
+    if d.abs() < 1e-12 || !std.f64.is_finite(d) { return .None }
+    .Some(Mat {
+        a: m.d / d,
+        b: -m.b / d,
+        c: -m.c / d,
+        d: m.a / d,
+        e: (m.c * m.f - m.d * m.e) / d,
+        f: (m.b * m.e - m.a * m.f) / d,
+    })
+}
+
+/// Whether squares stay squares: turned, mirrored and made larger evenly.
+fn Mat.even(m: Mat) -> bool {
+    let size = std.f64.max(m.a.abs() + m.b.abs(), m.c.abs() + m.d.abs())
+    let same = (m.a * m.a + m.b * m.b - (m.c * m.c + m.d * m.d)).abs()
+    let square = (m.a * m.c + m.b * m.d).abs()
+    same <= size * size * 0.01 && square <= size * size * 0.01
+}
+
+/// How much larger it makes a length, on average.
+fn Mat.scale(m: Mat) -> f64 {
+    m.det().abs().sqrt()
+}
+
+/// Whether straight boxes stay straight boxes.
+fn Mat.upright(m: Mat) -> bool {
+    (m.b.abs() < 1e-9 && m.c.abs() < 1e-9) || (m.a.abs() < 1e-9 && m.d.abs() < 1e-9)
+}
+
+fn least(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// A number from the file as a count or a code: none below 0, and no larger than any that means something.
+fn small_number(v: f64) -> u64 {
+    if v > 0.0 { std.f64.min(v, 100000000.0).to_u64() } else { 0 }
+}

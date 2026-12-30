@@ -1,0 +1,217 @@
+/// Fax packing (`CCITTFaxDecode`, ITU T.4 and T.6), as scans are often stored.
+namespace design.pdf
+
+/// Run lengths and their codes (ITU T.4 tables 2 and 3): white, black, and those both share.
+const WHITE_RUNS: str = "0:00110101 1:000111 2:0111 3:1000 4:1011 5:1100 6:1110 7:1111 8:10011 9:10100 10:00111 11:01000 12:001000 13:000011 14:110100 15:110101 16:101010 17:101011 18:0100111 19:0001100 20:0001000 21:0010111 22:0000011 23:0000100 24:0101000 25:0101011 26:0010011 27:0100100 28:0011000 29:00000010 30:00000011 31:00011010 32:00011011 33:00010010 34:00010011 35:00010100 36:00010101 37:00010110 38:00010111 39:00101000 40:00101001 41:00101010 42:00101011 43:00101100 44:00101101 45:00000100 46:00000101 47:00001010 48:00001011 49:01010010 50:01010011 51:01010100 52:01010101 53:00100100 54:00100101 55:01011000 56:01011001 57:01011010 58:01011011 59:01001010 60:01001011 61:00110010 62:00110011 63:00110100 64:11011 128:10010 192:010111 256:0110111 320:00110110 384:00110111 448:01100100 512:01100101 576:01101000 640:01100111 704:011001100 768:011001101 832:011010010 896:011010011 960:011010100 1024:011010101 1088:011010110 1152:011010111 1216:011011000 1280:011011001 1344:011011010 1408:011011011 1472:010011000 1536:010011001 1600:010011010 1664:011000 1728:010011011"
+const BLACK_RUNS: str = "0:0000110111 1:010 2:11 3:10 4:011 5:0011 6:0010 7:00011 8:000101 9:000100 10:0000100 11:0000101 12:0000111 13:00000100 14:00000111 15:000011000 16:0000010111 17:0000011000 18:0000001000 19:00001100111 20:00001101000 21:00001101100 22:00000110111 23:00000101000 24:00000010111 25:00000011000 26:000011001010 27:000011001011 28:000011001100 29:000011001101 30:000001101000 31:000001101001 32:000001101010 33:000001101011 34:000011010010 35:000011010011 36:000011010100 37:000011010101 38:000011010110 39:000011010111 40:000001101100 41:000001101101 42:000011011010 43:000011011011 44:000001010100 45:000001010101 46:000001010110 47:000001010111 48:000001100100 49:000001100101 50:000001010010 51:000001010011 52:000000100100 53:000000110111 54:000000111000 55:000000100111 56:000000101000 57:000001011000 58:000001011001 59:000000101011 60:000000101100 61:000001011010 62:000001100110 63:000001100111 64:0000001111 128:000011001000 192:000011001001 256:000001011011 320:000000110011 384:000000110100 448:000000110101 512:0000001101100 576:0000001101101 640:0000001001010 704:0000001001011 768:0000001001100 832:0000001001101 896:0000001110010 960:0000001110011 1024:0000001110100 1088:0000001110101 1152:0000001110110 1216:0000001110111 1280:0000001010010 1344:0000001010011 1408:0000001010100 1472:0000001010101 1536:0000001011010 1600:0000001011011 1664:0000001100100 1728:0000001100101"
+const SHARED_RUNS: str = "1792:00000001000 1856:00000001100 1920:00000001101 1984:000000010010 2048:000000010011 2112:000000010100 2176:000000010101 2240:000000010110 2304:000000010111 2368:000000011100 2432:000000011101 2496:000000011110 2560:000000011111"
+
+struct Fax {
+    k: i64
+    columns: u64
+    rows: u64
+    black_one: bool
+    aligned: bool
+}
+
+/// The settings when a file says none.
+fn Fax.plain(w: u64, h: u64) -> Fax {
+    let _ = w
+    Fax { k: 0, columns: 1728, rows: h, black_one: false, aligned: false }
+}
+
+fn Fax.read(mut f: Fax, mut s: Src, parms: pdf.ObjId) {
+    f.k = (s.num_of(parms, "K") ?? 0.0).to_i64()
+    f.columns = (s.num_of(parms, "Columns") ?? 1728.0).to_u64()
+    f.black_one = s.flag(parms, "BlackIs1")
+    f.aligned = s.flag(parms, "EncodedByteAlign")
+}
+
+/// Code to run length; the key is the code with a 1 before it.
+fn run_table(parts: [str; 2]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    for part in parts {
+        for entry in part.split(" ") {
+            let run: u64 = 0
+            let code: u64 = 1
+            let after = false
+            for i in 0..entry.len() {
+                let b = entry.byte(i)
+                if b == ':' {
+                    after = true
+                } else if after {
+                    code = code * 2 + (b - '0').to_u64()
+                } else {
+                    run = run * 10 + (b - '0').to_u64()
+                }
+            }
+            out.insert(code, run)
+        }
+    }
+    out
+}
+
+struct FaxBits {
+    at: u64
+}
+
+fn FaxBits.bit(mut b: FaxBits, data: [u8]) -> u64 {
+    let byte = b.at / 8
+    let v: u64 = if byte < data.len() { (data[byte].to_u64() >> (7 - b.at % 8)) & 1 } else { 0 }
+    b.at += 1
+    v
+}
+
+/// Steps over an end-of-line mark, if one stands here.
+fn FaxBits.end_of_line(mut b: FaxBits, data: [u8]) -> bool {
+    let from = b.at
+    let zeros: u64 = 0
+    while b.at < data.len() * 8 {
+        if b.bit(data) == 1 {
+            if zeros >= 11 { return true }
+            break
+        }
+        zeros += 1
+    }
+    b.at = from
+    false
+}
+
+fn FaxBits.run(mut b: FaxBits, data: [u8], table: Map<u64, u64>) -> Option<u64> {
+    let total: u64 = 0
+    loop {
+        let code: u64 = 1
+        let found: Option<u64> = .None
+        for _ in 0..13 {
+            code = code * 2 + b.bit(data)
+            found = table.get_cloned(code)
+            if found is .Some(_) { break }
+        }
+        let .Some(run) = found else { return .None }
+        total += run
+        if run < 64 { return .Some(total) }
+        if total > 100_000 { return .None }
+    }
+    .None
+}
+
+/// Unpacks to one bit a pixel, lines filled up to whole bytes.
+fn fax(data: [u8], how: Fax, height: u64) -> Option<Vec<u8>> {
+    let used: u64 = 0
+    fax_part(data, how, height, mut used)
+}
+
+/// The same, and how many bytes the picture took.
+fn fax_part(data: [u8], how: Fax, height: u64, mut used: u64) -> Option<Vec<u8>> {
+    let w = how.columns
+    if w == 0 || w > 30_000 || height == 0 || height > 30_000 || w * height > MOST_PIXELS { return .None }
+    let row = (w + 7) / 8
+    let out: Vec<u8> = Vec.filled(row * height, if how.black_one { 0u8 } else { 255u8 })
+    let white = run_table([WHITE_RUNS, SHARED_RUNS])
+    let black = run_table([BLACK_RUNS, SHARED_RUNS])
+    let bits = FaxBits { at: 0 }
+    let before: Vec<u64> = []
+    for y in 0..height {
+        if bits.at >= data.len() * 8 { break }
+        if how.aligned && how.k < 0 { bits.at = (bits.at + 7) / 8 * 8 }
+        let marked = bits.end_of_line(data)
+        // Two marks end the data.
+        if marked && bits.end_of_line(data) { break }
+        if how.aligned && how.k >= 0 && !marked { bits.at = (bits.at + 7) / 8 * 8 }
+        let one_dimension = how.k == 0 || (how.k > 0 && bits.bit(data) == 1)
+        let line: Vec<u64> = []
+        let good = if one_dimension {
+            plain_line(data, mut bits, white, black, w, mut line)
+        } else {
+            coded_line(data, mut bits, white, black, w, before, mut line)
+        }
+        let i: u64 = 0
+        while i < line.len() {
+            let from = least(line[i], w)
+            let to = if i + 1 < line.len() { least(line[i + 1], w) } else { w }
+            for x in from..to {
+                let at = y * row + x / 8
+                let mask = (128u64 >> (x % 8)).to_u8()
+                out[at] = if how.black_one { out[at] | mask } else { out[at] & (255u8 - mask) }
+            }
+            i += 2
+        }
+        if !good { break }
+        before = line
+    }
+    // The marks that end the data belong to it.
+    let _ = bits.end_of_line(data)
+    let _ = bits.end_of_line(data)
+    used = least((bits.at + 7) / 8, data.len())
+    .Some(out)
+}
+
+/// A line of runs, white first: the places where the colour changes.
+fn plain_line(data: [u8], mut bits: FaxBits, white: Map<u64, u64>, black: Map<u64, u64>, w: u64, mut line: Vec<u64>) -> bool {
+    let at: u64 = 0
+    let dark = false
+    while at < w {
+        let got = if dark { bits.run(data, black) } else { bits.run(data, white) }
+        let .Some(run) = got else { return false }
+        at += run
+        line.push(least(at, w))
+        dark = !dark
+        if line.len() > 2 * w { return false }
+    }
+    true
+}
+
+/// A line told by how it differs from the one before.
+fn coded_line(data: [u8], mut bits: FaxBits, white: Map<u64, u64>, black: Map<u64, u64>, w: u64, before: Vec<u64>, mut line: Vec<u64>) -> bool {
+    // `at` is one more than the position, so that "before the line" is 0.
+    let at: u64 = 0
+    let dark: u64 = 0
+    let index: u64 = 0
+    while at == 0 || at - 1 < w {
+        if line.len() > 2 * w { return false }
+        // The first change of the line before that is right of us and goes to the other colour.
+        while index > 0 && before[index - 1] + 1 > at { index -= 1 }
+        while index < before.len() && (before[index] + 1 <= at || index % 2 != dark) { index += 1 }
+        let b1 = if index < before.len() { before[index] } else { w }
+        let b2 = if index + 1 < before.len() { before[index + 1] } else { w }
+        let zeros: u64 = 0
+        while zeros < 7 && bits.bit(data) == 0 { zeros += 1 }
+        let shift: i64 = 0
+        if zeros == 0 {
+            shift = 0
+        } else if zeros == 1 {
+            shift = if bits.bit(data) == 1 { 1 } else { -1 }
+        } else if zeros == 2 {
+            // Two runs written out.
+            let first = if dark == 1 { bits.run(data, black) } else { bits.run(data, white) }
+            let .Some(a) = first else { return false }
+            let second = if dark == 1 { bits.run(data, white) } else { bits.run(data, black) }
+            let .Some(b) = second else { return false }
+            let start = if at == 0 { 0 } else { at - 1 }
+            let a1 = least(start + a, w)
+            let a2 = least(start + a + b, w)
+            line.push(a1)
+            line.push(a2)
+            if a2 + 1 <= at && a + b == 0 { return false }
+            at = a2 + 1
+            continue
+        } else if zeros == 3 {
+            // Pass: the colour goes on under the next change above.
+            at = b2 + 1
+            continue
+        } else if zeros == 4 {
+            shift = if bits.bit(data) == 1 { 2 } else { -2 }
+        } else if zeros == 5 {
+            shift = if bits.bit(data) == 1 { 3 } else { -3 }
+        } else {
+            return false
+        }
+        let place = b1.to_i64() + shift
+        if place < 0 || place.to_u64() + 1 < at { return false }
+        let a1 = least(place.to_u64(), w)
+        line.push(a1)
+        at = a1 + 1
+        dark = 1 - dark
+    }
+    true
+}

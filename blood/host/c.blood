@@ -1,0 +1,111 @@
+/// What Linux and Windows share: their windows are written in C (linux.c, windows.c), which tells what happens as a kind, a
+/// number and some bytes. Here that becomes an `Event` in a list.
+namespace design.host
+
+/// What their layers keep between calls, in a box that only the main thread opens. The windows are in C.
+priv struct Waiting {
+    events: Vec<Event>
+    /// The program has been called and has not yet taken what waits.
+    posted: bool
+    app: u64
+    /// The sockets to tell about, each with whether it is for writing. Only Windows keeps them here.
+    watched: Vec<(i32, bool)>
+}
+
+priv fn waiting() -> u64 { std.hot.box_new(Waiting { events: [], posted: false, app: 0, watched: [] }) }
+priv fn keep_app(h: u64, app: u64) { std.hot.with_box_mut<Waiting, ()>(h) { w => w.app = app } }
+priv fn kept_app(h: u64) -> u64 { std.hot.with_box<Waiting, u64>(h) { w => w.app } }
+
+priv fn taken(h: u64) -> Vec<Event> {
+    std.hot.with_box_mut<Waiting, Vec<Event>>(h) { w =>
+        w.posted = false
+        std.mem.take(mut w.events)
+    }
+}
+
+/// Puts an event in the list, and says whether the program has to be called for it: once, until it takes the list.
+priv fn enqueue(h: u64, move e: Event) -> bool {
+    let w = std.hot.box_take<Waiting>(h)
+    // Told again as long as there is something, so once is enough until the program took it.
+    if e is .Ready { fd, write } && has_ready(w.events, fd, write) {
+        std.hot.box_put<Waiting>(h, move w)
+        return false
+    }
+    w.events.push(move e)
+    let call = !w.posted
+    w.posted = true
+    std.hot.box_put<Waiting>(h, move w)
+    call
+}
+
+priv fn view_number(view: View) -> i32 {
+    match view {
+        .Main => 0
+        .Player => 1
+        .Studio => 2
+    }
+}
+
+priv fn view_from(n: u64) -> View {
+    match n {
+        1 => .Player
+        2 => .Studio
+        _ => .Main
+    }
+}
+
+/// The text from `from` to the next zero byte, and where what follows begins.
+priv fn word_at(data: Vec<u8>, from: u64) -> (str, u64) {
+    let end = from
+    while end < data.len() && data[end] != 0 { end += 1 }
+    let out: Vec<u8> = []
+    for i in from..end { out.push(data[i]) }
+    (std.text.from_utf8_lossy(out), end + 1)
+}
+
+/// What a page asked: address, key, name, each ended by a zero byte, then the body.
+priv fn request_of(number: u64, data: Vec<u8>) -> Event {
+    let (url, after_url) = word_at(data, 0)
+    let (key, after_key) = word_at(data, after_url)
+    let (name, after_name) = word_at(data, after_key)
+    let body: Vec<u8> = []
+    for i in after_name..data.len() { body.push(data[i]) }
+    Event.Ask { task: number / 4, view: view_from(number % 4), url: url, key: key, name: name, body: body }
+}
+
+/// `kind` as the enum of linux.c and windows.c.
+priv fn c_event(kind: i32, number: u64, move data: Vec<u8>) -> Event {
+    match kind {
+        0 => request_of(number, data)
+        1 => Event.Said { text: std.text.from_utf8_lossy(data) }
+        2 => Event.Loaded { view: view_from(number), url: std.text.from_utf8_lossy(data) }
+        3 => Event.Close { view: view_from(number) }
+        4 => {
+            let paths: Vec<str> = []
+            let next: u64 = 0
+            while next < data.len() {
+                let (path, after_path) = word_at(data, next)
+                paths.push(path)
+                next = after_path
+            }
+            Event.Chosen { tag: number, paths: paths }
+        }
+        5 => Event.Picture { tag: number, bytes: if data.len() == 0 { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(move data) } }
+        6 => Event.Ran { tag: number, result: std.text.from_utf8_lossy(data) }
+        7 => Event.Timer { tag: number }
+        _ => Event.Ready { fd: (number / 2).to_i32(), write: number % 2 == 1 }
+    }
+}
+
+/// The system's window for files as the C side takes it: what it is for (0: files to open, 1: a name to save under, 2: a
+/// folder), the name to begin with, and the kinds as "design, png".
+priv fn asked_for(what: Choose) -> (i32, str, str) {
+    let mode: i32 = if what.folder { 2 } else if what.save.is_some() { 1 } else { 0 }
+    let kinds: str = ""
+    for k in what.kinds {
+        if !kinds.is_empty() { kinds.push(", ") }
+        kinds.push(k)
+    }
+    let name: str = match what.save { .Some(n) => n.clone(), .None => "" }
+    (mode, name, kinds)
+}

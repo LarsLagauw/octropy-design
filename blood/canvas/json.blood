@@ -1,0 +1,97 @@
+/// Small helpers to build and read the JSON that goes to the screen and comes from it.
+namespace design.canvas
+
+pub fn text(s: str) -> std.json.Value {
+    .Str(s.clone())
+}
+
+pub fn maybe(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(x) => .Str(x.clone()),
+        .None => .Null,
+    }
+}
+
+pub fn count(n: u64) -> std.json.Value {
+    std.json.Value.from_u64(n)
+}
+
+pub fn flag(b: bool) -> std.json.Value {
+    .Bool(b)
+}
+
+pub fn list(of: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for v in of { items.push(v.clone()) }
+    .List { items }
+}
+
+/// An object in the making: `set` adds or replaces.
+pub struct Object {
+    pub keys: Vec<str>
+    pub values: Vec<std.json.Value>
+}
+
+pub fn Object.new() -> Object {
+    Object { keys: [], values: [] }
+}
+
+pub fn Object.set(mut o: Object, key: str, move value: std.json.Value) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = value
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(value)
+}
+
+pub fn Object.is_empty(o: Object) -> bool {
+    o.keys.len() == 0
+}
+
+pub fn Object.value(o: Object) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let values: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in o.keys { keys.push(k.clone()) }
+    for v in o.values { values.push(v.clone()) }
+    .Object { keys, values }
+}
+
+/// The text at place `i` of a list, when there is one.
+pub fn word(thing: std.json.Value, i: u64) -> Option<str> {
+    let at = thing.at_view(i)
+    let .Some(v) = at else { return .None }
+    v.as_str()
+}
+
+pub fn whole_number(thing: std.json.Value, i: u64) -> Option<u64> {
+    let at = thing.at_view(i)
+    let .Some(v) = at else { return .None }
+    v.as_u64()
+}
+
+pub fn is_null(thing: std.json.Value, i: u64) -> bool {
+    let at = thing.at_view(i)
+    let .Some(v) = at else { return true }
+    v.is_null()
+}
+
+/// The members of the object at place `i`; none when there is no object.
+pub fn members(thing: std.json.Value, i: u64) -> Vec<(str, std.json.Value)> {
+    let at = thing.at_view(i)
+    let .Some(v) = at else { return [] }
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } {
+        for k in 0..keys.len() { out.push((keys[k].clone(), values[k].clone())) }
+    }
+    out
+}
+
+/// A member of an object as text.
+pub fn member(v: std.json.Value, key: str) -> Option<str> {
+    let at = v.get_view(key)
+    let .Some(x) = at else { return .None }
+    x.as_str()
+}

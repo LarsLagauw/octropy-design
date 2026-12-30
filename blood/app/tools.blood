@@ -1,0 +1,1121 @@
+/// The tools of the agents. The list of them, with what each takes, stands in tools.txt. A tool that needs a picture or a look
+/// at a drawn frame answers later: what is left to do then is a `Step`.
+namespace design.app
+
+/// One call of one agent.
+struct Who {
+    conn: u64
+    number: std.json.Value
+    name: str
+    ask: std.json.Value
+}
+
+enum Out {
+    Now { value: std.json.Value }
+    Later
+}
+
+enum Step {
+    /// Where the layer is that a screenshot is wanted of.
+    ShotRect { c: u64, frame: str, only: str }
+    Shot { cw: f64, ch: f64, scale: f64 }
+    Inspect
+    /// Makes the frame as high as its content, then says `answer`, or the height.
+    Height { c: u64, frame: str, answer: Option<std.json.Value> }
+    ExportRect { c: u64, frame: str, only: str, path: str, scale: f64 }
+    ExportWrite { path: str }
+}
+
+/// The list of tools as MCP wants it.
+priv fn tool_list() -> std.json.Value needs { Sys } {
+    let tools: Vec<std.json.Value> = []
+    let name: str = ""
+    let about: str = ""
+    let props = design.canvas.Object.new()
+    let must: Vec<str> = []
+    let lines = std.text.lines(own_text("tools.txt"))
+    for i in 0..=lines.len() {
+        let line: str = if i < lines.len() { lines[i].clone() } else { "" }
+        if line.starts_with("\t") {
+            let rest = part(line, 1, line.len())
+            let fields = std.text.split(rest, "\t")
+            let spec = design.canvas.Object.new()
+            spec.set("type", text(fields[1]))
+            if fields.len() > 2 && fields[2].len() > 0 { spec.set("description", text(fields[2])) }
+            if fields[1] == "array" { spec.set("items", parsed("{}")) }
+            let param = part(fields[0], 0, if fields[0].ends_with("!") { fields[0].len() - 1 } else { fields[0].len() })
+            if fields[0].ends_with("!") { must.push(param.clone()) }
+            props.set(param, spec.value())
+            continue
+        }
+        if name.len() > 0 {
+            let looks = name.starts_with("get_") || name.starts_with("list_") || name == "screenshot" || name == "inspect_frame" || name == "search_icons"
+            let schema = object([("type", text("object")), ("properties", props.value()), ("required", texts(must.clone()))])
+            let notes = object([("readOnlyHint", flag(looks)), ("destructiveHint", flag(false)), ("openWorldHint", flag(false))])
+            tools.push(object([("name", text(name)), ("description", text(about)), ("inputSchema", schema), ("annotations", notes)]))
+        }
+        let (first, rest) = cut(line, "\t")
+        name = first
+        about = rest
+        props = design.canvas.Object.new()
+        must = []
+    }
+    list(tools)
+}
+
+priv fn now_seconds() -> u64 needs { Sys } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+fn Who.said(w: Who, k: str) -> Option<str> {
+    let t = maybe_word(w.ask, k)?
+    if t.len() == 0 { return .None }
+    .Some(t)
+}
+
+fn Who.must(w: Who, k: str) -> str fails { design.canvas.Failed } {
+    maybe_word(w.ask, k) ?? fail design.canvas.failed("`$k` is missing")
+}
+
+fn Who.list(w: Who, k: str) -> Vec<std.json.Value> { things(w.ask, k) }
+
+priv fn say_text(words: str) -> Out { .Now { value: text(words) } }
+priv fn say_value(value: std.json.Value) -> Out { .Now { value: value.clone() } }
+
+fn App.front_open(app: App) -> Option<u64> {
+    let c = app.front?
+    if app.place(c).is_none() { return .None }
+    .Some(c)
+}
+
+fn App.canvas_named(mut app: App, name: str) -> u64 needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let path: str = ""
+    for f in each(app.files([])) {
+        if path.len() == 0 && (std.text.lower(word(f, "name")) == std.text.lower(name) || word(f, "path") == name) { path = word(f, "path") }
+    }
+    if path.len() == 0 && whole_path(name) && name.ends_with(".design") && there(name) { path = name.clone() }
+    if path.len() == 0 { fail design.canvas.failed("There is no canvas “$name”. See list_canvases.") }
+    app.open(path)?
+}
+
+/// The canvas that is meant; opened when it is not.
+fn App.meant(mut app: App, w: Who) -> u64 needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    match w.said("canvas") {
+        .Some(name) => app.canvas_named(name)?
+        .None => app.front_open() ?? fail design.canvas.failed("No canvas is open. Name one: see list_canvases.")
+    }
+}
+
+fn App.told(mut app: App, c: u64, done: std.json.Value) needs { design.host.Host } {
+    app.tell(object([("c", count(c)), ("changed", at(done, "changed"))]))
+}
+
+/// A change, in the name of this agent, and the person sees it at once. Gives what was made.
+fn App.change(mut app: App, w: Who, c: u64, steps: Vec<std.json.Value>) -> Vec<str> needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    // Who may only comment sends it to who may write it down.
+    if steps.is_empty() || !app.may(c, steps)? { return [] }
+    let i = app.at(c)?
+    let done = app.canvases[i].canvas.edit(steps, w.name)?
+    app.told(c, done)
+    let made: Vec<str> = []
+    for m in things(done, "made") { made.push(m.as_str() ?? "") }
+    made
+}
+
+priv fn first_of(made: Vec<str>) -> str {
+    if made.len() > 0 { made[0].clone() } else { "" }
+}
+
+/// Where the agent works now: the person sees a moving edge there.
+fn App.works_at(mut app: App, w: Who, c: u64, frame: str) needs { Sys, design.host.Host } {
+    let path: str = match app.place(c) { .Some(i) => app.canvases[i].canvas.path.clone(), .None => "" }
+    for n in 0..app.agents.agents.len() {
+        if app.agents.agents[n].id != w.conn { continue }
+        app.agents.agents[n].path = .Some(path.clone())
+        app.agents.agents[n].frame = frame.clone()
+        app.agents.agents[n].when = now_seconds()
+    }
+    app.show_agents()
+}
+
+/// A frame by its id or name.
+fn App.frame(mut app: App, w: Who, c: u64, k: str) -> design.canvas.Id needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let wanted = w.must(k)?
+    let i = app.at(c)?
+    let found: Vec<design.canvas.Id> = []
+    if design.canvas.Id.parse(wanted) is .Some(id) && app.canvases[i].canvas.frame_of(id) == .Some(id) {
+        found.push(id)
+    } else {
+        for page in app.canvases[i].canvas.all(.None, "page") {
+            for f in app.canvases[i].canvas.all(.Some(page), "frame") {
+                let name = app.canvases[i].canvas.get(f, "name") ?? ""
+                if std.text.lower(name) == std.text.lower(wanted) { found.push(f) }
+            }
+        }
+    }
+    if found.len() == 0 { fail design.canvas.failed("There is no frame “$wanted”. See get_canvas.") }
+    if found.len() > 1 { fail design.canvas.failed("There are ${found.len()} frames “$wanted”. Use an id from get_canvas.") }
+    let frame = found[0]
+    app.works_at(w, c, "$frame")
+    frame
+}
+
+fn App.page(mut app: App, w: Who, c: u64) -> design.canvas.Id needs { Sys } fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let all = app.canvases[i].canvas.all(.None, "page")
+    let .Some(wanted) = w.said("page") else {
+        if all.len() == 0 { fail design.canvas.failed("no page") }
+        return all[0]
+    }
+    for p in all {
+        let name = app.canvases[i].canvas.get(p, "name") ?? ""
+        if "$p" == wanted || std.text.lower(name) == std.text.lower(wanted) { return p }
+    }
+    fail design.canvas.failed("There is no page “$wanted”.")
+}
+
+fn App.component(mut app: App, c: u64, wanted: str) -> std.json.Value fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    for o in each(app.canvases[i].canvas.components()) {
+        if word(o, "id") == wanted || std.text.lower(word(o, "name")) == std.text.lower(wanted) { return o.clone() }
+    }
+    fail design.canvas.failed("There is no component “$wanted”. See list_components.")
+}
+
+/// The top part for rules, decisions…
+fn App.holder(mut app: App, c: u64, kind: str) -> str needs { Sys } fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let id = app.canvases[i].canvas.home(kind)?
+    "$id"
+}
+
+fn App.shelf(mut app: App, c: u64) -> str needs { Sys } fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    app.canvases[i].canvas.shelf()?
+}
+
+/// HTML as an agent writes it, as the canvas keeps it.
+priv fn taken_html(html: str) -> str fails { design.canvas.Failed } {
+    // Data inside HTML makes every later look at it long and dear.
+    let pieces = std.text.split(html, "data:")
+    for i in 1..pieces.len() {
+        let d = pieces[i].clone()
+        if d.len() <= 1000 || d.starts_with("image/svg") { continue }
+        let at = std.text.splitn(d, ";base64,", 2)
+        if at.len() == 2 && at[0].len() < 60 {
+            fail design.canvas.failed("There is data written inside this HTML. Add pictures with upload_asset and fonts with upload_font, and use the address you get back.")
+        }
+    }
+    kept(html)
+}
+
+priv fn last_place(t: str, what: str) -> Option<u64> {
+    let found: Result<u64, std.NotFound> = try std.text.rfind(t, what)
+    match found { .Ok(i) => .Some(i), .Err(_) => .None }
+}
+
+/// HTML that is not finished yet, up to the last whole tag; a style or script only when it is closed.
+priv fn so_far(html: str) -> str {
+    let end = html.len()
+    if last_place(html, "<") is .Some(i) && !html[i..].contains(">") { end = i }
+    let tags: [str; 2] = ["script", "style"]
+    for t in 0..2 {
+        let head: str = html[0..end]
+        let open = last_place(head, "<${tags[t]}")
+        let close = last_place(head, "</${tags[t]}>")
+        if open is .Some(o) && (close.is_none() || (close ?? 0) < o) { end = o }
+    }
+    part(html, 0, end)
+}
+
+/// Makes room for a frame: to the right of the last one, in the same row.
+fn App.room(mut app: App, c: u64, page: design.canvas.Id, w: f64) -> (f64, f64) fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    let ws: Vec<f64> = []
+    let hs: Vec<f64> = []
+    for f in app.canvases[i].canvas.all(.Some(page), "frame") {
+        xs.push(app.canvases[i].canvas.number(f, "x") ?? 0.0)
+        ys.push(app.canvases[i].canvas.number(f, "y") ?? 0.0)
+        ws.push(app.canvases[i].canvas.number(f, "w") ?? 0.0)
+        hs.push(app.canvases[i].canvas.number(f, "h") ?? 0.0)
+    }
+    if xs.len() == 0 { return (0.0, 0.0) }
+    let last: u64 = 0
+    for n in 1..xs.len() {
+        if ys[n] > ys[last] || ys[n] == ys[last] && xs[n] >= xs[last] { last = n }
+    }
+    let y = ys[last]
+    let right = xs[last] + ws[last]
+    let bottom = ys[0] + hs[0]
+    for n in 0..xs.len() {
+        if std.f64.abs(ys[n] - y) < 400.0 { right = std.f64.max(right, xs[n] + ws[n]) }
+        bottom = std.f64.max(bottom, ys[n] + hs[n])
+    }
+    // After some six thousand points a new row begins.
+    if right + w > 7000.0 { (0.0, bottom + 100.0) } else { (right + 80.0, y) }
+}
+
+/// A picture or a look at a frame; the rest happens when it is there.
+fn App.later(mut app: App, w: Who, move step: Step, ask: Vec<(str, std.json.Value)>) -> Out needs { Sys, design.host.Host } {
+    let call = app.tag()
+    app.agents.calls.insert(call, Call { conn: w.conn, number: w.number.clone(), step: step })
+    if app.conn(w.conn) is .Some(i) { app.agents.conns[i].owed += 1 }
+    app.shoot(object(ask), .Agent { call: call })
+    .Later
+}
+
+fn App.fit(mut app: App, w: Who, c: u64, frame: str, move answer: Option<std.json.Value>) -> Out needs { Sys, design.host.Host } {
+    app.later(w, .Height { c: c, frame: frame.clone(), answer: answer }, [("c", count(c)), ("frame", text(frame)), ("look", flag(true))])
+}
+
+fn App.agent_picture(mut app: App, call: u64, move result: Result<Vec<u8>, str>) needs { Sys, design.host.Host } {
+    let found = app.agents.calls.remove(call)
+    let .Some(one) = found else { return }
+    let conn = one.conn
+    let number = one.number.clone()
+    if app.conn(conn) is .Some(i) { app.agents.conns[i].owed -= 1 }
+    match move result {
+        .Err(why) => app.reply_tool(conn, number, .Err(why.clone()))
+        .Ok(bytes) => {
+            let who = Who { conn: conn, number: number.clone(), name: "Agent", ask: parsed("{}") }
+            for a in app.agents.agents { if a.id == conn { who.name = a.name.clone() } }
+            let done = try app.step(who, one.step.clone(), move bytes)
+            match done {
+                .Ok(out) => match out {
+                    .Now { value } => app.reply_tool(conn, number, .Ok(value.clone()))
+                    .Later => ()
+                }
+                .Err(e) => app.reply_tool(conn, number, .Err(e.why))
+            }
+        }
+    }
+    app.part_with(conn)
+}
+
+priv fn shown_number(f: f64) -> str {
+    if f == std.f64.floor(f) { return "${f.to_i64()}" }
+    let out = ""
+    std.text.push_f64_shortest(mut out, f)
+    out
+}
+
+fn App.step(mut app: App, w: Who, move step: Step, move bytes: Vec<u8>) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    match move step {
+        .ShotRect { c, frame, only } => {
+            let rect = at(parsed_bytes(bytes), "rect")
+            if rect == .Null { fail design.canvas.failed("That layer is not to be seen.") }
+            let sides = each(rect)
+            let cw = std.f64.max(if sides.len() > 2 { sides[2].as_f64() ?? 1.0 } else { 1.0 }, 1.0)
+            let ch = std.f64.max(if sides.len() > 3 { sides[3].as_f64() ?? 1.0 } else { 1.0 }, 1.0)
+            app.shot(w, c, frame, .Some(only), rect, cw, ch)
+        }
+        .Shot { cw, ch, scale } => {
+            let picture = object([("type", text("image")), ("data", text(design.canvas.to_base64(bytes))), ("mimeType", text("image/png"))])
+            let note = object([("type", text("text")), ("text", text("${shown_number(cw)} × ${shown_number(ch)} points, shown at ${std.text.fmt_f64_fixed(scale, 2)}"))])
+            say_value(list([picture, note]))
+        }
+        .Inspect => say_value(parsed_bytes(bytes))
+        .Height { c, frame, answer } => {
+            let height = std.f64.ceil(num(parsed_bytes(bytes), "height") ?? 0.0)
+            if height >= 1.0 { let _ = app.change(w, c, [list([text("set"), text(frame), object([("h", std.json.Value.from_f64(height))])])])? }
+            match answer {
+                .Some(v) => say_value(v)
+                .None => say_value(object([("height", std.json.Value.from_f64(height))]))
+            }
+        }
+        .ExportRect { c, frame, only, path, scale } => {
+            let rect = at(parsed_bytes(bytes), "rect")
+            app.later(w, .ExportWrite { path: path.clone() }, [("c", count(c)), ("frame", text(frame)), ("only", text(only)), ("clip", rect), ("scale", std.json.Value.from_f64(scale))])
+        }
+        .ExportWrite { path } => {
+            write_file(path, move bytes)?
+            say_value(object([("written", text(path))]))
+        }
+    }
+}
+
+fn App.shot(mut app: App, w: Who, c: u64, frame: str, only: Option<str>, clip: std.json.Value, cw: f64, ch: f64) -> Out needs { Sys, design.host.Host } {
+    // More dots than this no agent looks at.
+    let asked = num(w.ask, "scale") ?? 1.0
+    let scale = std.f64.min(std.f64.max(std.f64.min(asked, 4.0), 0.1), 1568.0 / std.f64.max(cw, ch))
+    app.later(w, .Shot { cw: cw, ch: ch, scale: scale }, [("c", count(c)), ("frame", text(frame)), ("only", maybe(only)), ("clip", clip.clone()), ("scale", std.json.Value.from_f64(scale))])
+}
+
+priv fn layer_count(layers: std.json.Value) -> u64 {
+    let n: u64 = 0
+    for l in each(layers) { n += 1 + layer_count(at(l, "kids")) }
+    n
+}
+
+priv fn tokens_css(all: std.json.Value) -> std.json.Value {
+    let values = design.canvas.Object.new()
+    for t in things(all, "tokens") {
+        if maybe_word(t, "name") is .Some(n) { values.set("--$n", at(t, "v")) }
+    }
+    let themes: Vec<std.json.Value> = []
+    for t in things(all, "themes") { themes.push(at(t, "name")) }
+    let fonts: Vec<str> = []
+    for t in things(all, "fonts") {
+        if maybe_word(t, "name") is .Some(n) && !fonts.contains(n) { fonts.push(n) }
+    }
+    fonts.sort_by({ a, b => std.text.cmp(a, b) })
+    object([("values", values.value()), ("themes", list(themes)), ("fonts", texts(fonts))])
+}
+
+priv fn tailwind(all: std.json.Value) -> std.json.Value {
+    let groups: Vec<str> = []
+    let members_of: Vec<design.canvas.Object> = []
+    for t in things(all, "tokens") {
+        let kind = word(t, "kind")
+        let group: str = match kind {
+            "color" => "colors"
+            "radius" => "borderRadius"
+            "space" => "spacing"
+            "size" => "fontSize"
+            "font" => "fontFamily"
+            "weight" => "fontWeight"
+            "line" => "lineHeight"
+            "letter" => "letterSpacing"
+            "opacity" => "opacity"
+            "breakpoint" => "screens"
+            _ => "maxWidth"
+        }
+        let found: Option<u64> = .None
+        for i in 0..groups.len() { if groups[i] == group { found = .Some(i) } }
+        if found.is_none() {
+            found = .Some(groups.len())
+            groups.push(group.clone())
+            members_of.push(design.canvas.Object.new())
+        }
+        let name = word(t, "name")
+        if found is .Some(i) { members_of[i].set(name, text("var(--$name)")) }
+    }
+    let out = design.canvas.Object.new()
+    for i in 0..groups.len() { out.set(groups[i], members_of[i].value()) }
+    object([("theme", object([("extend", out.value())]))])
+}
+
+priv fn kind_of(name: str) -> str {
+    let (plain, _) = cut(std.text.lower(name), "?")
+    let (_, end) = split_name(plain)
+    match end {
+        ".png" => "image/png"
+        ".jpg" | ".jpeg" => "image/jpeg"
+        ".gif" => "image/gif"
+        ".webp" => "image/webp"
+        ".avif" => "image/avif"
+        ".svg" => "image/svg+xml"
+        ".mp4" => "video/mp4"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn starts(b: [u8], at: u64, with: str) -> bool {
+    if at + with.len() > b.len() { return false }
+    for i in 0..with.len() { if b[at + i] != with.byte(i) { return false } }
+    true
+}
+
+/// What the bytes say they are.
+priv fn seen(b: [u8]) -> Option<str> {
+    if b.len() >= 4 && b[0] == 0x89 && starts(b, 1, "PNG") { return .Some("image/png") }
+    if b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF { return .Some("image/jpeg") }
+    if starts(b, 0, "GIF") { return .Some("image/gif") }
+    if starts(b, 0, "RIFF") && starts(b, 8, "WEBP") { return .Some("image/webp") }
+    if starts(b, 4, "ftypavif") { return .Some("image/avif") }
+    .None
+}
+
+struct Icon {
+    score: u64
+    name: str
+    inner: str
+}
+
+/// Icons whose name has these words; what fits best comes first.
+fn App.icons(mut app: App, words: Vec<str>, most: u64) -> Vec<std.json.Value> needs { Sys } {
+    if app.agents.icons.len() == 0 {
+        let packed = own("icons.bin") ?? []
+        let opened = try std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options.default())
+        if opened is .Ok(b) { app.agents.icons = std.text.from_utf8_lossy(b.clone()) }
+    }
+    let found: Vec<Icon> = []
+    for line in std.text.lines(app.agents.icons) {
+        let (name, inner) = cut(line, "\t")
+        let hits: u64 = 0
+        for w in words { if name.contains(w) { hits += 1 } }
+        if hits == 0 && !words.is_empty() { continue }
+        let score = (words.len() - hits) * 1000 + name.len()
+        for w in words {
+            let part = std.text.split(name, "-").contains(w)
+            score += if name == w { 0 } else if part { 10 } else { 50 }
+        }
+        found.push(Icon { score: score, name: name, inner: inner })
+    }
+    found.sort_by({ a, b => match a.score.cmp(b.score) { .Equal => std.text.cmp(a.name, b.name), other => other } })
+    let out: Vec<std.json.Value> = []
+    let take = std.num.max(std.num.min(most, 3000), 1)
+    for i in found {
+        if out.len() == take { break }
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\">${i.inner}</svg>"
+        out.push(object([("name", text(i.name)), ("svg", text(svg))]))
+    }
+    out
+}
+
+/// Settings and CSS of a copy, as the canvas keeps them.
+priv fn copy_look(w: Who, mut v: design.canvas.Object) {
+    for m in members(at(w.ask, "props")) {
+        let value: std.json.Value = if m.1.is_str() || m.1.is_null() { m.1.clone() } else { text(m.1.encode()) }
+        v.set("p:${m.0}", value)
+    }
+    for m in members(at(w.ask, "css")) { v.set("$$${m.0}", m.1.clone()) }
+}
+
+priv fn step_list(op: str, rest: Vec<std.json.Value>) -> std.json.Value {
+    let all: Vec<std.json.Value> = [text(op)]
+    for r in rest { all.push(r.clone()) }
+    list(all)
+}
+
+priv fn change_of(part: str, values: std.json.Value) -> std.json.Value {
+    list([text("set"), text(part), values.clone()])
+}
+
+fn App.tool(mut app: App, w: Who, name: str) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    match name {
+        "get_guide" => {
+            let topic: str = w.said("topic") ?? "start"
+            for p in std.text.split(own_text("guide.md"), "# ") {
+                let parts = std.text.splitn(p, "\n", 2)
+                if parts.len() == 2 && parts[0] == topic { return say_text(std.text.trim(parts[1])) }
+            }
+            fail design.canvas.failed("There is nothing about that. Topics: start, html, design, components, tokens, prototype, files, comments.")
+        }
+        "set_status" => {
+            let words = w.must("text")?
+            let short: str = if words.len() > 120 { std.text.from_utf8_lossy(std.bytes.of_str(words)[0..120].to_vec()) } else { words }
+            for n in 0..app.agents.agents.len() {
+                if app.agents.agents[n].id != w.conn { continue }
+                app.agents.agents[n].doing = short.clone()
+                app.agents.agents[n].when = now_seconds()
+            }
+            if w.said("frame").is_some() {
+                let c = app.meant(w)?
+                let _ = app.frame(w, c, "frame")?
+            } else {
+                app.show_agents()
+            }
+            return say_text("The person sees it.")
+        }
+        "list_canvases" => {
+            let front: Option<str> = match app.front_open() {
+                .Some(c) => match app.place(c) { .Some(i) => .Some(app.canvases[i].canvas.path.clone()), .None => .None }
+                .None => .None
+            }
+            let all: Vec<std.json.Value> = []
+            for f in each(app.files([])) {
+                let path = word(f, "path")
+                all.push(object([("path", text(path)), ("name", at(f, "name")), ("changed", at(f, "changed")), ("open", flag(front == .Some(path)))]))
+            }
+            return say_value(list(all))
+        }
+        "create_canvas" => {
+            let title = w.must("name")?
+            let path = app.act("new", std.bytes.of_str(object([("name", text(title))]).encode()), "")?
+            let made = path.as_str() ?? ""
+            app.front = .Some(app.open(made)?)
+            app.tell(object([("go to", path.clone())]))
+            return say_value(object([("canvas", path)]))
+        }
+        "search_icons" => {
+            let words = std.text.split_whitespace(std.text.lower(w.must("words")?))
+            return say_value(list(app.icons(words, whole(w.ask, "most") ?? 20)))
+        }
+        _ => ()
+    }
+    let c = app.meant(w)?
+    match name {
+        "rename_canvas" | "duplicate_canvas" => {
+            let i = app.at(c)?
+            let path = app.canvases[i].canvas.path.clone()
+            let op: str = if name == "rename_canvas" { "rename" } else { "duplicate" }
+            let new = app.file(op, path, w.said("name") ?? "")?
+            if op == "rename" { app.tell(object([("renamed", list([text(path), new.clone()]))])) }
+            say_value(object([("canvas", new)]))
+        }
+        "get_canvas" => app.get_canvas(c)?
+        "create_page" => {
+            let title = w.must("name")?
+            let made = app.change(w, c, [list([text("part"), .Null, text("page"), object([("name", text(title))])])])?
+            say_value(object([("page", text(first_of(made)))]))
+        }
+        "update_page" => {
+            let page = "${app.page(w, c)?}"
+            let steps: Vec<std.json.Value> = []
+            if yes(w.ask, "delete") {
+                let i = app.at(c)?
+                if app.canvases[i].canvas.all(.None, "page").len() < 2 { fail design.canvas.failed("The last page stays.") }
+                steps.push(list([text("bin"), text(page)]))
+            } else {
+                let v = design.canvas.Object.new()
+                if w.said("name") is .Some(t) { v.set("name", text(t)) }
+                if w.said("color") is .Some(t) { v.set("color", text(t)) }
+                if w.said("start").is_some() { v.set("start", text("${app.frame(w, c, "start")?}")) }
+                steps.push(change_of(page, v.value()))
+                if whole(w.ask, "place") is .Some(n) { steps.push(list([text("move"), text(page), .Null, count(n)])) }
+            }
+            let _ = app.change(w, c, steps)?
+            say_text("Done.")
+        }
+        "create_frame" => app.create_frame(w, c)?
+        "write_frame" => app.write_frame(w, c)?
+        "get_frame" => {
+            let frame = app.frame(w, c, "frame")?
+            let ids = yes(w.ask, "ids")
+            let i = app.at(c)?
+            let html: str = match w.said("layer") {
+                .Some(l) => if l.contains("/") {
+                    app.canvases[i].canvas.within(l) ?? fail design.canvas.failed("no such layer")
+                } else {
+                    let id = design.canvas.Id.parse(l) ?? fail design.canvas.failed("no such layer")
+                    if ids { app.canvases[i].canvas.outer(id, true) } else { app.canvases[i].canvas.source(id) }
+                }
+                .None => if ids { app.canvases[i].canvas.html(frame, true) } else { app.canvases[i].canvas.source(frame) }
+            }
+            say_text(shown(html))
+        }
+        "edit_frame" => app.edit_frame(w, c)?
+        "update_frame" => app.update_frame(w, c)?
+        "delete_frame" => {
+            let frame = app.frame(w, c, "frame")?
+            let _ = app.change(w, c, [list([text("bin"), text("$frame")])])?
+            say_text("Thrown away; undo in the app brings it back.")
+        }
+        "screenshot" => app.screenshot(w, c)?
+        "inspect_frame" => {
+            let frame = app.frame(w, c, "frame")?
+            app.later(w, .Inspect, [("c", count(c)), ("frame", text("$frame")), ("look", flag(true))])
+        }
+        "export" => app.export_tool(w, c)?
+        "list_versions" => {
+            let part = design.canvas.Id.parse(w.must("part")?) ?? fail design.canvas.failed("no such part")
+            let i = app.at(c)?
+            say_value(list(app.canvases[i].canvas.versions(part, 50)?))
+        }
+        "restore_version" => {
+            let part = design.canvas.Id.parse(w.must("part")?) ?? fail design.canvas.failed("no such part")
+            let _ = app.change(w, c, [list([text("back"), text("$part"), text(w.must("version")?)])])?
+            say_text("It is back.")
+        }
+        "get_tokens" => {
+            let i = app.at(c)?
+            let all = app.canvases[i].canvas.tokens()
+            match w.said("as") ?? "" {
+                "css" => say_text(app.canvases[i].canvas.dress())
+                "tailwind" => say_value(tailwind(all))
+                _ => say_value(all)
+            }
+        }
+        "set_tokens" => app.set_tokens(w, c)?
+        "list_components" => {
+            let i = app.at(c)?
+            say_value(app.canvases[i].canvas.components())
+        }
+        "get_component" => {
+            let o = app.component(c, w.must("component")?)?
+            let id = design.canvas.Id.parse(word(o, "id")) ?? fail design.canvas.failed("no such part")
+            let i = app.at(c)?
+            let out = design.canvas.Object.new()
+            for m in members(o) { out.set(m.0, m.1.clone()) }
+            out.set("html", text(shown(app.canvases[i].canvas.outer(id, true))))
+            say_value(out.value())
+        }
+        "create_component" => app.create_component(w, c)?
+        "update_component" => app.update_component(w, c)?
+        "insert_copy" => {
+            let o = app.component(c, w.must("component")?)?
+            let frame = app.frame(w, c, "frame")?
+            let parent: str = w.said("parent") ?? "$frame#body"
+            let v = design.canvas.Object.new()
+            copy_look(w, mut v)
+            let made = app.change(w, c, [
+                list([text("part"), text(parent), text("#use"), object([("of", at(o, "id"))])]),
+                change_of("=0", v.value()),
+                list([text("move"), text("=0"), text(parent), at(w.ask, "place")]),
+            ])?
+            say_value(object([("copy", text(first_of(made)))]))
+        }
+        "update_copy" => app.update_copy(w, c)?
+        "import_components" => {
+            let from = app.canvas_named(w.must("from")?)?
+            let names: Vec<str> = []
+            for n in w.list("components") { if n.as_str() is .Some(s) { names.push(s) } }
+            let only: Option<Vec<str>> = if names.is_empty() { .None } else { .Some(names) }
+            let out = app.import(from, c, only, true, yes(w.ask, "style"), w.name)?
+            app.tell(object([("c", count(c)), ("changed", at(out, "changed"))]))
+            say_value(at(out, "names"))
+        }
+        "get_rules" => {
+            let i = app.at(c)?
+            say_value(app.canvases[i].canvas.notes("rules", "rule"))
+        }
+        "set_rules" => {
+            let title = w.must("name")?
+            let body = w.must("text")?
+            let home = app.holder(c, "rules")?
+            let i = app.at(c)?
+            let old: Option<str> = .None
+            for r in each(app.canvases[i].canvas.notes("rules", "rule")) {
+                if word(r, "name") == title { old = maybe_word(r, "id") }
+            }
+            let step: std.json.Value = match old {
+                .Some(id) => if body.len() == 0 { list([text("bin"), text(id)]) } else { change_of(id, object([("text", text(body))])) }
+                .None => list([text("part"), text(home), text("rule"), object([("name", text(title)), ("text", text(body))])])
+            }
+            let _ = app.change(w, c, [step])?
+            say_text("Written.")
+        }
+        "save_decision" => {
+            let home = app.holder(c, "decisions")?
+            let note = object([("text", text(w.must("text")?)), ("by", text(w.name)), ("when", count(now_seconds()))])
+            let _ = app.change(w, c, [list([text("part"), text(home), text("decision"), note])])?
+            say_text("Kept.")
+        }
+        "get_prototype" => {
+            let i = app.at(c)?
+            let pages: Vec<std.json.Value> = []
+            for p in things(app.canvases[i].canvas.outline(), "pages") { pages.push(object([("page", at(p, "name")), ("start", at(p, "start"))])) }
+            say_value(object([("links", app.canvases[i].canvas.links()), ("pages", list(pages))]))
+        }
+        "link" => {
+            let part = w.must("part")?
+            let i = app.at(c)?
+            let is_frame = match design.canvas.Id.parse(part) { .Some(p) => app.canvases[i].canvas.frame_of(p) == .Some(p), .None => false }
+            let to: str = if is_frame { "$part#body" } else { part }
+            let actions = w.list("actions")
+            let go: std.json.Value = if actions.is_empty() { .Null } else { text(list(actions.clone()).encode()) }
+            let _ = app.change(w, c, [change_of(to, object([("@data-o-go", go)]))])?
+            say_text("Linked.")
+        }
+        "upload_asset" => app.upload_asset(w, c)?
+        "upload_font" => app.upload_font(w, c)?
+        "get_comments" => {
+            let i = app.at(c)?
+            let all = app.canvases[i].canvas.comments()
+            if yes(w.ask, "done") {
+                say_value(all)
+            } else {
+                let open: Vec<std.json.Value> = []
+                for x in each(all) { if at(x, "done") == .Null { open.push(x.clone()) } }
+                say_value(list(open))
+            }
+        }
+        "answer_comment" => {
+            let id = w.must("comment")?
+            let steps: Vec<std.json.Value> = []
+            if w.said("text") is .Some(t) {
+                steps.push(list([text("part"), text(id), text("answer"), object([("text", text(t)), ("by", text(w.name)), ("when", count(now_seconds()))])]))
+            }
+            let done: std.json.Value = at(w.ask, "done")
+            if done.is_bool() { steps.push(change_of(id, object([("done", if yes(w.ask, "done") { flag(true) } else { .Null })]))) }
+            let _ = app.change(w, c, steps)?
+            say_text("Done.")
+        }
+        _ => fail design.canvas.failed("There is no tool “$name”.")
+    }
+}
+
+fn App.get_canvas(mut app: App, c: u64) -> Out fails { design.canvas.Failed } {
+    let i = app.at(c)?
+    let short: Vec<std.json.Value> = []
+    for o in each(app.canvases[i].canvas.components()) {
+        if yes(o, "gone") { continue }
+        short.push(object([("id", at(o, "id")), ("name", at(o, "name")), ("about", at(o, "about")), ("props", at(o, "props")), ("used", at(o, "used"))]))
+    }
+    let outline = app.canvases[i].canvas.outline()
+    let pages: Vec<std.json.Value> = []
+    for p in things(outline, "pages") {
+        let frames: Vec<std.json.Value> = []
+        for f in things(p, "frames") {
+            let id = design.canvas.Id.parse(word(f, "id")) ?? continue
+            let out = design.canvas.Object.new()
+            for m in members(f) { out.set(m.0, m.1.clone()) }
+            out.set("layers", count(layer_count(app.canvases[i].canvas.layers(id))))
+            frames.push(out.value())
+        }
+        let out = design.canvas.Object.new()
+        for m in members(p) { out.set(m.0, m.1.clone()) }
+        out.set("frames", list(frames))
+        pages.push(out.value())
+    }
+    let open: u64 = 0
+    for x in each(app.canvases[i].canvas.comments()) { if at(x, "done") == .Null { open += 1 } }
+    say_value(object([
+        ("canvas", text(app.canvases[i].canvas.name())), ("path", text(app.canvases[i].canvas.path)), ("pages", list(pages)),
+        ("rules", app.canvases[i].canvas.notes("rules", "rule")), ("decisions", app.canvases[i].canvas.notes("decisions", "decision")),
+        ("tokens", tokens_css(app.canvases[i].canvas.tokens())), ("components", list(short)), ("open comments", count(open)),
+    ]))
+}
+
+fn App.create_frame(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let page = "${app.page(w, c)?}"
+    let wide = std.f64.min(std.f64.max(num(w.ask, "w") ?? 1440.0, 1.0), 20000.0)
+    let high = std.f64.min(std.f64.max(num(w.ask, "h") ?? 900.0, 1.0), 40000.0)
+    let x = num(w.ask, "x")
+    let y = num(w.ask, "y")
+    let place: (f64, f64) = if x is .Some(a) && y is .Some(b) { (a, b) } else {
+        let i = app.at(c)?
+        let id = app.page(w, c)?
+        app.room(c, id, wide)?
+    }
+    let html: str = match w.said("html") {
+        .Some(t) => taken_html(t)?
+        .None => "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>body{margin:0}</style></head><body></body></html>"
+    }
+    let values = object([("name", text(w.must("name")?)), ("x", std.json.Value.from_f64(place.0)), ("y", std.json.Value.from_f64(place.1)), ("w", std.json.Value.from_f64(wide)), ("h", std.json.Value.from_f64(high))])
+    let made = app.change(w, c, [list([text("frame"), text(page), values, text(html)])])?
+    let id = first_of(made)
+    app.works_at(w, c, id)
+    let next: str = if w.said("html").is_some() { "Look at it with screenshot." } else { "Fill it with write_frame." }
+    say_value(object([("frame", text(id)), ("x", std.json.Value.from_f64(place.0)), ("y", std.json.Value.from_f64(place.1)), ("w", std.json.Value.from_f64(wide)), ("h", std.json.Value.from_f64(high)), ("next", text(next))]))
+}
+
+fn App.write_frame(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let frame = "${app.frame(w, c, "frame")?}"
+    let piece = taken_html(w.must("html")?)?
+    let found: Option<u64> = .None
+    for n in 0..app.agents.drafts.len() { if app.agents.drafts[n].canvas == c && app.agents.drafts[n].frame == frame { found = .Some(n) } }
+    if found.is_none() {
+        found = .Some(app.agents.drafts.len())
+        app.agents.drafts.push(Draft { canvas: c, frame: frame.clone(), text: "" })
+    }
+    let at_ = found ?? 0
+    app.agents.drafts[at_].text.push(piece)
+    let more = yes(w.ask, "more")
+    let html: str = if more { so_far(app.agents.drafts[at_].text) } else { app.agents.drafts[at_].text.clone() }
+    if !more { let _ = app.agents.drafts.remove(at_) catch { std.NotFound { .. } => return say_text("") } }
+    if std.text.trim(html).len() > 0 { let _ = app.change(w, c, [list([text("fill"), text(frame), text(html)])])? }
+    if more { say_text("Go on with the next piece.") } else { say_text("Written. Now look at it with screenshot and inspect_frame.") }
+}
+
+fn App.edit_frame(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let frame = app.frame(w, c, "frame")?
+    let i = app.at(c)?
+    let html: str = shown(app.canvases[i].canvas.source(frame))
+    let edits = w.list("edits")
+    for n in 0..edits.len() {
+        let old = word(edits[n], "old")
+        if old.len() == 0 { fail design.canvas.failed("`old` is missing") }
+        let new = word(edits[n], "new")
+        let parts = std.text.split(html, old)
+        let times = parts.len() - 1
+        if times == 0 { fail design.canvas.failed("Edit $n: that text is not there. Nothing was changed. Read the frame again: somebody may have changed it, and attributes and styles are written in one fixed way.") }
+        if times > 1 && !yes(edits[n], "all") { fail design.canvas.failed("Edit $n: that text is there $times times. Give more of it, or `all`. Nothing was changed.") }
+        html = std.text.join(parts, new)
+    }
+    let html = taken_html(html)?
+    let _ = app.may(c, [list([text("fill"), text("$frame"), text("")])])?
+    let j = app.at(c)?
+    let done = app.canvases[j].canvas.rewrite(frame, html, w.name)?
+    app.told(c, done)
+    say_text("Changed. Look at it with screenshot.")
+}
+
+fn App.update_frame(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let frame = app.frame(w, c, "frame")?
+    let id = "$frame"
+    let v = design.canvas.Object.new()
+    let sides: [str; 4] = ["x", "y", "w", "h"]
+    for k in 0..4 {
+        if num(w.ask, sides[k]) is .Some(n) {
+            let value = if k >= 2 { std.f64.min(std.f64.max(n, 1.0), 40000.0) } else { n }
+            v.set(sides[k], std.json.Value.from_f64(value))
+        }
+    }
+    if w.said("name") is .Some(n) { v.set("name", text(n)) }
+    if maybe_word(w.ask, "theme") is .Some(t) { v.set("theme", if t.len() == 0 { .Null } else { text(t) }) }
+    match w.said("status") ?? "" {
+        "" => ()
+        "draft" => v.set("status", .Null)
+        "review" => v.set("status", text("review"))
+        "implemented" => v.set("status", text("implemented"))
+        _ => fail design.canvas.failed("Only draft, review or implemented. The person approves.")
+    }
+    let flags: [str; 3] = ["locked", "hidden", "cover"]
+    for k in 0..3 {
+        if at(w.ask, flags[k]).is_bool() { v.set(flags[k], if yes(w.ask, flags[k]) { flag(true) } else { .Null }) }
+    }
+    let steps: Vec<std.json.Value> = []
+    if !v.is_empty() { steps.push(change_of(id, v.value())) }
+    if w.said("page").is_some() {
+        let page = app.page(w, c)?
+        steps.push(list([text("move"), text(id), text("$page")]))
+    }
+    if w.said("order") is .Some(o) {
+        let i = app.at(c)?
+        let (page, _) = app.canvases[i].canvas.stands(frame)?
+        steps.push(if o == "back" { list([text("move"), text(id), text("$page"), count(0)]) } else { list([text("move"), text(id), text("$page")]) })
+    }
+    let _ = app.change(w, c, steps)?
+    if yes(w.ask, "fit") { return app.fit(w, c, id, .None) }
+    say_text("Done.")
+}
+
+fn App.screenshot(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let frame: str = ""
+    let only: Option<str> = .None
+    match w.said("component") {
+        .Some(o) => {
+            let found = app.component(c, o)?
+            let in_frame = design.canvas.Id.parse(word(found, "frame")) ?? fail design.canvas.failed("That component was thrown away.")
+            frame = "$in_frame"
+            only = maybe_word(found, "id")
+        }
+        .None => {
+            frame = "${app.frame(w, c, "frame")?}"
+            only = w.said("layer")
+        }
+    }
+    let i = app.at(c)?
+    let id = design.canvas.Id.parse(frame) ?? fail design.canvas.failed("no such frame")
+    let wide = app.canvases[i].canvas.number(id, "w") ?? 100.0
+    let high = app.canvases[i].canvas.number(id, "h") ?? 100.0
+    match only {
+        .Some(layer) => app.later(w, .ShotRect { c: c, frame: frame.clone(), only: layer.clone() }, [("c", count(c)), ("frame", text(frame)), ("look", flag(true)), ("only", text(layer))])
+        .None => app.shot(w, c, frame, .None, list([count(0), count(0), std.json.Value.from_f64(wide), std.json.Value.from_f64(high)]), std.f64.max(wide, 1.0), std.f64.max(high, 1.0))
+    }
+}
+
+fn App.export_tool(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let frame = app.frame(w, c, "frame")?
+    let path = w.must("path")?
+    let (_, end) = split_name(std.text.lower(leaf_of(path)))
+    if !whole_path(path) || there(path) { fail design.canvas.failed("Give a whole path to a file that is not there yet.") }
+    let scale = num(w.ask, "scale") ?? 2.0
+    match end {
+        ".pdf" => app.later(w, .ExportWrite { path: path.clone() }, [("c", count(c)), ("pdf", list([text("$frame")]))])
+        ".png" => match w.said("layer") {
+            .Some(layer) => app.later(w, .ExportRect { c: c, frame: "$frame", only: layer.clone(), path: path.clone(), scale: scale }, [("c", count(c)), ("frame", text("$frame")), ("look", flag(true)), ("only", text(layer))])
+            .None => app.later(w, .ExportWrite { path: path.clone() }, [("c", count(c)), ("frame", text("$frame")), ("scale", std.json.Value.from_f64(scale))])
+        }
+        ".html" => {
+            let part = match w.said("layer") {
+                .Some(l) => design.canvas.Id.parse(l) ?? fail design.canvas.failed("no such layer")
+                .None => frame
+            }
+            let i = app.at(c)?
+            write_file(path, std.bytes.of_str(app.canvases[i].canvas.whole(part)))?
+            say_value(object([("written", text(path))]))
+        }
+        _ => fail design.canvas.failed("The name has to end in .png, .pdf or .html.")
+    }
+}
+
+/// The part of the token or theme with this name.
+priv fn named(all: std.json.Value, list_: str, name: std.json.Value) -> Option<str> {
+    for t in things(all, list_) { if at(t, "name") == name { return maybe_word(t, "id") } }
+    .None
+}
+
+fn App.set_tokens(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let tokens = app.holder(c, "tokens")?
+    let themes = app.holder(c, "themes")?
+    let i = app.at(c)?
+    let have = app.canvases[i].canvas.tokens()
+    let steps: Vec<std.json.Value> = []
+    for t in w.list("themes") {
+        let id = named(have, "themes", at(t, "name"))
+        match id {
+            .Some(there_) => {
+                if yes(t, "delete") { steps.push(list([text("bin"), text(there_)])) }
+                else if at(t, "rename").is_str() { steps.push(change_of(there_, object([("name", at(t, "rename"))]))) }
+            }
+            .None => if !yes(t, "delete") { steps.push(list([text("part"), text(themes), text("theme"), object([("name", at(t, "name"))])])) }
+        }
+    }
+    for t in w.list("tokens") {
+        let title = word(t, "name")
+        let fine = title.len() > 0
+        for n in 0..title.len() {
+            let b = title.byte(n)
+            if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { fine = false }
+        }
+        if !fine { fail design.canvas.failed("A token needs a name of letters, digits and dashes.") }
+        let id = named(have, "tokens", at(t, "name"))
+        if yes(t, "delete") {
+            if id is .Some(there_) { steps.push(list([text("bin"), text(there_)])) }
+            continue
+        }
+        let v = design.canvas.Object.new()
+        let value = at(t, "value")
+        if value != .Null { v.set("v", if value.is_str() { value.clone() } else { text(value.encode()) }) }
+        if maybe_word(t, "about") is .Some(x) { v.set("about", text(x)) }
+        for m in members(at(t, "themes")) { v.set("v:${m.0}", m.1.clone()) }
+        match id {
+            .Some(there_) => {
+                if maybe_word(t, "rename") is .Some(new) {
+                    let part = design.canvas.Id.parse(there_) ?? fail design.canvas.failed("no such part")
+                    let j = app.at(c)?
+                    let done = app.canvases[j].canvas.rename_token(part, new, w.name)?
+                    app.tell(object([("c", count(c)), ("changed", at(done, "changed"))]))
+                }
+                if !v.is_empty() { steps.push(change_of(there_, v.value())) }
+            }
+            .None => {
+                let written = if value.is_str() { value.as_str() ?? "" } else if value == .Null { "" } else { value.encode() }
+                v.set("name", text(title))
+                let guessed_kind: str = if written.starts_with("#") || written.contains("rgb") || written.contains("hsl") || written.contains("oklch") { "color" } else { "space" }
+                v.set("kind", text(maybe_word(t, "kind") ?? guessed_kind))
+                steps.push(list([text("part"), text(tokens), text("token"), v.value()]))
+            }
+        }
+    }
+    let _ = app.change(w, c, steps)?
+    let j = app.at(c)?
+    say_value(tokens_css(app.canvases[j].canvas.tokens()))
+}
+
+priv const MARKS: [(str, str); 3] = [("about", "@data-o-about"), ("code", "@data-o-code"), ("name", "@data-o-component")]
+
+fn App.create_component(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let out: Vec<std.json.Value> = []
+    for o in w.list("components") {
+        let title = maybe_word(o, "name") ?? fail design.canvas.failed("A component needs a name.")
+        let v = design.canvas.Object.new()
+        v.set("@data-o-component", text(title))
+        for k in 0..2 { if maybe_word(o, MARKS[k].0) is .Some(t) { v.set(MARKS[k].1, text(t)) } }
+        if at(o, "props").is_array() { v.set("@data-o-props", text(at(o, "props").encode())) }
+        let id: str = ""
+        match maybe_word(o, "layer") {
+            .Some(layer) => {
+                let _ = app.change(w, c, [change_of(layer, v.value())])?
+                id = layer.clone()
+            }
+            .None => {
+                let html = maybe_word(o, "html") ?? fail design.canvas.failed("Give a layer or html.")
+                let shelf = app.shelf(c)?
+                let made = app.change(w, c, [list([text("add"), text("$shelf#body"), .Null, text(taken_html(html)?)]), change_of("=0", v.value())])?
+                id = first_of(made)
+            }
+        }
+        out.push(object([("component", text(id)), ("name", text(title))]))
+    }
+    let shelf = try app.shelf(c)
+    match shelf {
+        .Ok(id) => app.fit(w, c, id, .Some(list(out)))
+        .Err(_) => say_value(list(out))
+    }
+}
+
+fn App.update_component(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let o = app.component(c, w.must("component")?)?
+    let id = word(o, "id")
+    if yes(w.ask, "delete") {
+        let _ = app.change(w, c, [list([text("bin"), text(id)])])?
+        return say_text("Thrown away. Its copies stay as they are.")
+    }
+    if yes(w.ask, "restore") {
+        let shelf = app.shelf(c)?
+        let _ = app.change(w, c, [list([text("home"), text(id), text("$shelf#body")])])?
+        return say_text("It is back.")
+    }
+    let v = design.canvas.Object.new()
+    for k in 0..3 { if w.said(MARKS[k].0) is .Some(t) { v.set(MARKS[k].1, text(t)) } }
+    let props = at(w.ask, "props")
+    if props.is_array() { v.set("@data-o-props", text(props.encode())) }
+    let steps: Vec<std.json.Value> = []
+    if w.said("html") is .Some(html) {
+        // What makes it a component stands on the element itself, and new HTML may not have it.
+        steps.push(list([text("become"), text(id), text(taken_html(html)?)]))
+        for k in 0..3 {
+            if maybe_word(o, MARKS[k].0) is .Some(t) && w.said(MARKS[k].0).is_none() { v.set(MARKS[k].1, text(t)) }
+        }
+        if at(o, "props").is_array() && at(o, "props").len() > 0 && !props.is_array() { v.set("@data-o-props", text(at(o, "props").encode())) }
+    }
+    steps.push(change_of(id, v.value()))
+    let _ = app.change(w, c, steps)?
+    say_text("Changed; ${at(o, "used").encode()} copies follow.")
+}
+
+fn App.update_copy(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let copy = w.must("copy")?
+    if yes(w.ask, "detach") {
+        let made = app.change(w, c, [list([text("detach"), text(copy)])])?
+        return say_value(object([("layer", text(first_of(made)))]))
+    }
+    let steps: Vec<std.json.Value> = []
+    if yes(w.ask, "reset") { steps.push(list([text("forget"), text(copy), text("o:")])) }
+    let v = design.canvas.Object.new()
+    copy_look(w, mut v)
+    if !v.is_empty() { steps.push(change_of(copy, v.value())) }
+    for p in w.list("parts") {
+        let id = "$copy/${maybe_word(p, "id") ?? fail design.canvas.failed("A part needs its id; see get_component.")}"
+        if maybe_word(p, "text") is .Some(t) {
+            let safe = std.text.join(std.text.split(std.text.join(std.text.split(t, "&"), "&amp;"), "<"), "&lt;")
+            steps.push(list([text("fill"), text(id), text(safe)]))
+        }
+        if at(p, "css") is .Object { .. } {
+            let css = design.canvas.Object.new()
+            for m in members(at(p, "css")) { css.set("$$${m.0}", m.1.clone()) }
+            steps.push(change_of(id, css.value()))
+        }
+    }
+    let _ = app.change(w, c, steps)?
+    say_text("Changed.")
+}
+
+fn App.upload_asset(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let kind: str = ""
+    let data: Vec<u8> = []
+    if w.said("path") is .Some(p) {
+        kind = kind_of(p)
+        data = read_file(p)?
+    } else if w.said("url") is .Some(u) {
+        kind = kind_of(u)
+        data = fetch(u, app.keep)?
+    } else {
+        kind = w.said("kind") ?? "image/png"
+        data = design.canvas.base64(std.text.trim(w.must("data")?)) ?? fail design.canvas.failed("That is not base64.")
+    }
+    if data.len() > 50 << 20 { fail design.canvas.failed("50 MB at most.") }
+    let kind: str = seen(data) ?? kind
+    if !kind.starts_with("image/") && !kind.starts_with("video/") { fail design.canvas.failed("That is no picture.") }
+    let i = app.at(c)?
+    let name = app.canvases[i].canvas.keep(kind, data)?
+    say_value(object([("src", text("/asset/$name")), ("kind", text(kind)), ("bytes", count(data.len()))]))
+}
+
+fn App.upload_font(mut app: App, w: Who, c: u64) -> Out needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let added: std.json.Value = .Null
+    if w.said("google") is .Some(g) {
+        let i = app.at(c)?
+        let full = try google_into(mut app.canvases[i].canvas, app.keep, g, "ital,wght@0,400;0,700;1,400")
+        added = match full {
+            .Ok(v) => v.clone()
+            .Err(_) => google_into(mut app.canvases[i].canvas, app.keep, g, "wght@400;700")?
+        }
+    } else if w.said("url") is .Some(u) {
+        let data = fetch(u, app.keep)?
+        let i = app.at(c)?
+        added = list([take_font(mut app.canvases[i].canvas, leaf_of(u), data)?])
+    } else {
+        let p = w.must("path")?
+        let data = read_file(p)?
+        let i = app.at(c)?
+        added = list([take_font(mut app.canvases[i].canvas, leaf_of(p), data)?])
+    }
+    let home = app.holder(c, "fonts")?
+    let steps: Vec<std.json.Value> = []
+    let weights: Vec<std.json.Value> = []
+    let all = each(added)
+    for f in all {
+        steps.push(list([text("part"), text(home), text("font"), f.clone()]))
+        weights.push(at(f, "weight"))
+    }
+    let _ = app.change(w, c, steps)?
+    let family: std.json.Value = if all.len() > 0 { at(all[0], "name") } else { .Null }
+    say_value(object([("font-family", family), ("weights", list(weights))]))
+}

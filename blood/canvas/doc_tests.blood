@@ -1,0 +1,70 @@
+namespace design.canvas
+
+priv fn done(mut d: Doc, who: str) {
+    let _ = d.commit(100, who)
+}
+
+/// Everything about a part and what is in it, to compare two copies by.
+fn drawn(s: State, id: Id, mut out: str) {
+    out.push("($id")
+    for k in s.keys(id) {
+        out.push(" $k=")
+        out.push(s.get(id, k) ?? std.json.encode(s.json(id, k) ?? .Null))
+    }
+    for c in s.children(id) { drawn(s, c, mut out) }
+    out.push(")")
+}
+
+priv fn all(d: Doc) -> str {
+    let out = ""
+    for c in d.state.kids_of(.Top) { drawn(d.state, c, mut out) }
+    out
+}
+
+/// Sends each what the other lacks.
+priv fn meet(mut a: Doc, mut b: Doc) {
+    let for_b = a.export(b.have)
+    let for_a = b.export(a.have)
+    let to_b = try decode_changes(for_b)
+    let to_a = try decode_changes(for_a)
+    if to_b is .Ok(list) { let _ = b.add(list.clone()) }
+    if to_a is .Ok(list) { let _ = a.add(list.clone()) }
+}
+
+/// A page with a text in it, held by two writers.
+priv fn pair() -> (Doc, Doc, Id, Id) {
+    let a = Doc.new(7)
+    let page = a.part(.Top, "page", .None)
+    let box = a.part(.In(page), "div", .None)
+    let text = a.part(.In(box), "#text", .None)
+    a.value(text, "t", .Some(.Str("the sea is high")))
+    done(mut a, "Anna")
+    let b = Doc.new(9)
+    let blob = a.export(Version.new())
+    let list = try decode_changes(blob)
+    if list is .Ok(l) { let _ = b.add(l.clone()) }
+    (move a, move b, box, text)
+}
+
+test "two copies edited apart come together the same in either order" {
+    let results: Vec<str> = []
+    for round in 0..2 {
+        let (a, b, box, text) = pair()
+        a.set(box, "@title", .Str("from a"))
+        a.value(text, "t", .Some(.Str("the sea is very high")))
+        let _ = a.part(.In(box), "a-part", .Some(0))
+        done(mut a, "Anna")
+        b.set(box, "@title", .Str("from b"))
+        b.value(text, "t", .Some(.Str("the grey sea is high")))
+        b.set(box, "@class", .Str("tall"))
+        let _ = b.part(.In(box), "b-part", .Some(0))
+        done(mut b, "Ben")
+        if round == 0 { meet(mut a, mut b) } else { meet(mut b, mut a) }
+        assert all(a) == all(b)
+        assert a.state.letters(a.state.text_of(text, "t") ?? text) == "the grey sea is very high"
+        assert a.state.says(box, "@class", "tall")
+        assert a.have.same(b.have)
+        results.push(all(a))
+    }
+    assert results[0] == results[1]
+}

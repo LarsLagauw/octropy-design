@@ -1,0 +1,309 @@
+/// The changes of a canvas and the state they make together.
+///
+/// A change is what one writer did in one go, with the changes it knew (`deps`) and a Lamport number. All changes
+/// are applied in one order, (lamport, writer): that respects what was known, and is the same everywhere. So two
+/// copies with the same changes have the same state, whichever way round they came together. A change that comes in
+/// and belongs earlier in that order is put there: what came after is taken back, and done again behind it.
+namespace design.canvas
+
+pub struct Change {
+    pub peer: u64
+    /// The number of its first operation, and how many it takes.
+    pub start: u64
+    pub len: u64
+    pub lamport: u64
+    /// Seconds since 1970.
+    pub time: u64
+    pub who: str
+    /// The last operation of each change that nothing built on yet, when it was made.
+    pub deps: Vec<Id>
+    pub ops: Vec<Op>
+    /// What applying each of them replaced.
+    pub back: Vec<Back>
+}
+
+pub fn Change.last(c: Change) -> Id {
+    Id { peer: c.peer, counter: c.start + c.len - 1 }
+}
+
+pub struct Doc {
+    pub state: State
+    /// In the order they came.
+    pub changes: Vec<Change>
+    /// Indices of `changes`, in the order they are applied.
+    pub order: Vec<u64>
+    /// Per writer, its changes by number.
+    pub of_peer: Map<u64, Vec<u64>>
+    pub have: Version
+    pub heads: Vec<Id>
+    /// The next Lamport number.
+    pub clock: u64
+    /// Came in before what they build on.
+    pub pending: Vec<Change>
+    /// Who writes here.
+    pub peer: u64
+    /// The change being made, already applied.
+    pub open: Vec<Op>
+    pub open_back: Vec<Back>
+    pub open_len: u64
+    /// The state was built anew: everything may look different.
+    pub rebuilt: bool
+}
+
+pub fn Doc.new(peer: u64) -> Doc {
+    Doc { state: State.new(), changes: [], order: [], of_peer: Map.new(), have: Version.new(), heads: [], clock: 0, pending: [], peer, open: [], open_back: [], open_len: 0, rebuilt: false }
+}
+
+/// The name the next operation will have.
+pub fn Doc.next(d: Doc) -> Id {
+    Id { peer: d.peer, counter: d.have.end(d.peer) + d.open_len }
+}
+
+/// Does an operation here, and gives its name.
+pub fn Doc.act(mut d: Doc, move op: Op) -> Id {
+    let id = d.next()
+    let back = d.state.apply(id, op)
+    d.open_len += op.len()
+    d.open.push(move op)
+    d.open_back.push(back)
+    id
+}
+
+/// Takes back what is not committed yet, without a trace.
+pub fn Doc.rollback(mut d: Doc) {
+    while d.open_back.len() > 0 {
+        let back = try d.open_back.pop()
+        if back is .Ok(b) { d.state.revert(b) }
+    }
+    d.open = []
+    d.open_len = 0
+}
+
+/// Seals what was done into a change; gives its index.
+pub fn Doc.commit(mut d: Doc, time: u64, who: str) -> Option<u64> {
+    if d.open.len() == 0 { return .None }
+    let ops = std.mem.replace(mut d.open, [])
+    let back = std.mem.replace(mut d.open_back, [])
+    let c = Change { peer: d.peer, start: d.have.end(d.peer), len: d.open_len, lamport: d.clock, time, who: who.clone(), deps: d.heads.clone(), ops, back }
+    d.open_len = 0
+    let n = d.changes.len()
+    d.note(c)
+    d.order.push(n)
+    .Some(n)
+}
+
+/// Books a change that is applied, or about to be.
+priv fn Doc.note(mut d: Doc, move c: Change) {
+    let n = d.changes.len()
+    d.have.reach(c.peer, c.start + c.len)
+    let last = c.last()
+    let heads: Vec<Id> = []
+    for h in d.heads {
+        let known = false
+        for dep in c.deps {
+            if dep == h { known = true }
+        }
+        if !known { heads.push(h) }
+    }
+    heads.push(last)
+    d.heads = heads
+    d.clock = std.num.max<u64>(d.clock, c.lamport + c.len)
+    if !d.of_peer.contains(c.peer) { d.of_peer.insert(c.peer, []) }
+    let i = d.of_peer.index_of_opt(c.peer) ?? 0
+    d.of_peer.with_value_mut(i) { list => list.push(n) }
+    d.changes.push(move c)
+}
+
+priv fn Doc.ready(d: Doc, c: Change) -> bool {
+    if c.start != d.have.end(c.peer) { return false }
+    for dep in c.deps {
+        if dep.counter >= d.have.end(dep.peer) { return false }
+    }
+    true
+}
+
+/// Whether change `a` is applied before change `b`.
+priv fn Doc.before(d: Doc, a: u64, b: u64) -> bool {
+    let x = d.changes[a].lamport
+    let y = d.changes[b].lamport
+    x < y || (x == y && d.changes[a].peer < d.changes[b].peer)
+}
+
+priv fn Doc.undo_change(mut d: Doc, c: u64) {
+    while d.changes[c].back.len() > 0 {
+        let back = try d.changes[c].back.pop()
+        if back is .Ok(b) { d.state.revert(b) }
+    }
+}
+
+/// Does a change that is booked already; `keep`: with what it replaced, so that it can be taken back.
+priv fn Doc.redo_change(mut d: Doc, c: u64, keep: bool) {
+    let peer = d.changes[c].peer
+    let counter = d.changes[c].start
+    let back: Vec<Back> = []
+    for i in 0..d.changes[c].ops.len() {
+        let was = d.state.apply(Id { peer, counter }, d.changes[c].ops[i])
+        if keep { back.push(move was) }
+        counter += d.changes[c].ops[i].len()
+    }
+    d.changes[c].back = back
+}
+
+/// Takes in changes from elsewhere. What is known already is left out; what builds on something that is not here
+/// waits. Only between changes of our own. Gives the indices of those taken.
+pub fn Doc.add(mut d: Doc, move incoming: Vec<Change>) -> Vec<u64> {
+    let taken = d.book(move incoming)
+    if taken.len() == 0 { return taken }
+    let fresh = taken.clone()
+    d.in_order(mut fresh)
+    // Everything from the first place where a new one belongs is taken back and done again, the new ones among it.
+    let keep = d.order.len()
+    while keep > 0 && d.before(fresh[0], d.order[keep - 1]) { keep -= 1 }
+    // What was read from the file cannot be taken back: then everything is done from the start.
+    let anew = false
+    for i in keep..d.order.len() {
+        let c = d.order[i]
+        if d.changes[c].back.len() != d.changes[c].ops.len() { anew = true }
+    }
+    if anew { keep = 0 }
+    let later: Vec<u64> = []
+    while d.order.len() > keep {
+        let c = try d.order.pop()
+        if c is .Ok(i) {
+            if !anew { d.undo_change(i) }
+            later.push(i)
+        }
+    }
+    later.reverse()
+    if anew {
+        d.state = State.new()
+        d.state.quiet = true
+        d.rebuilt = true
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < later.len() || b < fresh.len() {
+        let c = if b >= fresh.len() || (a < later.len() && d.before(later[a], fresh[b])) {
+            a += 1
+            later[a - 1]
+        } else {
+            b += 1
+            fresh[b - 1]
+        }
+        d.redo_change(c, true)
+        d.order.push(c)
+    }
+    d.state.quiet = false
+    taken
+}
+
+priv fn Doc.in_order(d: Doc, mut list: Vec<u64>) {
+    list.sort_by { a, b => if d.before(a, b) { Ordering.Less } else if d.before(b, a) { Ordering.Greater } else { Ordering.Equal } }
+}
+
+/// Books every change that has all it builds on; gives their indices. They are not applied yet.
+priv fn Doc.book(mut d: Doc, move incoming: Vec<Change>) -> Vec<u64> {
+    let first = d.changes.len()
+    let waiting = std.mem.replace(mut d.pending, [])
+    waiting.append_move(move incoming)
+    let more = true
+    while more && waiting.len() > 0 {
+        more = false
+        let rest: Vec<Change> = []
+        waiting.reverse()
+        loop {
+            let next = try waiting.pop()
+            let .Ok(c) = next else { break }
+            if c.len == 0 || c.start + c.len <= d.have.end(c.peer) { continue }
+            if d.ready(c) {
+                d.note(move c)
+                more = true
+            } else {
+                rest.push(move c)
+            }
+        }
+        waiting = rest
+    }
+    d.pending = waiting
+    [i for i in first..d.changes.len()]
+}
+
+/// The changes of a file, into an empty document. What they did cannot be taken back, and nobody is told.
+pub fn Doc.load(mut d: Doc, move incoming: Vec<Change>) {
+    let fresh = d.book(move incoming)
+    d.in_order(mut fresh)
+    d.state.quiet = true
+    for c in fresh {
+        d.redo_change(c, false)
+        d.order.push(c)
+    }
+    d.state.quiet = false
+}
+
+/// Everything somebody at version `theirs` does not have yet.
+pub fn Doc.export(d: Doc, theirs: Version) -> Vec<u8> {
+    let list: Vec<u64> = []
+    for c in d.order {
+        if d.changes[c].start + d.changes[c].len > theirs.end(d.changes[c].peer) { list.push(c) }
+    }
+    let out: Vec<u8> = []
+    blob_head(mut out, list.len())
+    for c in list { put_change(mut out, d.changes[c]) }
+    out
+}
+
+/// The change an operation is part of.
+pub fn Doc.change_of(d: Doc, id: Id) -> Option<u64> {
+    let found: Option<view Vec<u64>> = d.of_peer.get_view(id.peer)
+    let .Some(list) = found else { return .None }
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let c = list[mid]
+        if d.changes[c].start + d.changes[c].len <= id.counter {
+            low = mid + 1
+        } else if d.changes[c].start > id.counter {
+            high = mid
+        } else {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// For every change, whether it is one of these or was known to one of them.
+pub fn Doc.known_to(d: Doc, from: Vec<u64>) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(d.changes.len(), false)
+    let next = from.clone()
+    loop {
+        let got = try next.pop()
+        let .Ok(c) = got else { break }
+        if seen[c] { continue }
+        seen[c] = true
+        for i in 0..d.changes[c].deps.len() {
+            let up = d.change_of(d.changes[c].deps[i])
+            if up is .Some(u) { next.push(u) }
+        }
+    }
+    seen
+}
+
+/// The state as it was right after the change with this operation, seen by who made it.
+pub fn Doc.at(d: Doc, version: Id) -> Option<State> {
+    let c = d.change_of(version)
+    let .Some(end) = c else { return .None }
+    let from: Vec<u64> = [end]
+    let seen = d.known_to(from)
+    let s = State.new()
+    for i in d.order {
+        if !seen[i] { continue }
+        let peer = d.changes[i].peer
+        let counter = d.changes[i].start
+        for k in 0..d.changes[i].ops.len() {
+            let _ = s.apply(Id { peer, counter }, d.changes[i].ops[k])
+            counter += d.changes[i].ops[k].len()
+        }
+    }
+    .Some(s)
+}

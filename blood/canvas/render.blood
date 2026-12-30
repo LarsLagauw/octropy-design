@@ -1,0 +1,403 @@
+/// The tree as HTML again. A component is any element with `data-o-component`. A copy of it is a part "#use" with the
+/// component's id in "of". It keeps only what is its own: "o:<part>:<key>" is a changed value of a part inside,
+/// "p:<name>" a setting, and its children fill the slots.
+namespace design.canvas
+
+/// How a part is looked at: from inside a copy of a component its values can be others.
+pub struct See {
+    pub ids: bool
+    pub source: bool
+    pub path: str
+    pub changes: Map<str, std.json.Value>
+    pub settings: Map<str, str>
+    /// The copy and its component.
+    pub copy: Option<(Id, Id)>
+    pub deep: u64
+}
+
+pub fn See.plain(ids: bool, source: bool) -> See {
+    See { ids, source, path: "", changes: Map.new(), settings: Map.new(), copy: .None, deep: 0 }
+}
+
+priv const EMPTY: [str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+
+pub fn plain_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace("\u{a0}", "&nbsp;")
+}
+
+/// Keeps a list of (name, value) sorted by name.
+priv fn set_attr(mut attrs: Vec<(str, str)>, key: str, value: str) {
+    let k: u64 = 0
+    while k < attrs.len() {
+        if attrs[k].0 == key {
+            attrs[k] = (key.clone(), value.clone())
+            return
+        }
+        if key < attrs[k].0 { break }
+        k += 1
+    }
+    if k == attrs.len() {
+        attrs.push((key.clone(), value.clone()))
+    } else {
+        try { attrs.insert(k, (key.clone(), value.clone()))? } catch { _ => () }
+    }
+}
+
+priv fn attr_of(attrs: Vec<(str, str)>, key: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == key { return .Some(a.1.clone()) }
+    }
+    .None
+}
+
+priv fn drop_attr(mut attrs: Vec<(str, str)>, key: str) {
+    for i in 0..attrs.len() {
+        if attrs[i].0 == key {
+            let _ = attrs.try_remove(i)
+            return
+        }
+    }
+}
+
+struct Looked {
+    kind: str
+    text: str
+    attrs: Vec<(str, str)>
+    css: str
+}
+
+struct Style {
+    prop: str
+    place: i64
+    value: str
+}
+
+priv fn take_value(mut out: Looked, mut styles: Vec<Style>, k: str, v: std.json.Value) {
+    if k.is_empty() { return }
+    let first = k.byte(0)
+    if k == "k" {
+        if v is .Str(s) { out.kind = s.clone() }
+    } else if k == "t" {
+        if v is .Str(s) { out.text = s.clone() }
+    } else if first == '@' {
+        let name = k[1..].clone()
+        if v is .Str(s) { set_attr(mut out.attrs, name, s) }
+        if v is .Null { drop_attr(mut out.attrs, name) }
+    } else if first == '$' {
+        let prop = k[1..].clone()
+        for i in 0..styles.len() {
+            if styles[i].prop == prop {
+                if v is .Null { let _ = styles.try_remove(i) }
+                break
+            }
+        }
+        if v is .List { items } {
+            let place: i64 = if items.len() > 0 { items[0].as_i64() ?? 0 } else { 0 }
+            let value: str = if items.len() > 1 { items[1].as_str() ?? "" } else { "" }
+            for i in 0..styles.len() {
+                if styles[i].prop == prop {
+                    styles[i].place = place
+                    styles[i].value = value
+                    return
+                }
+            }
+            styles.push(Style { prop, place, value })
+        }
+    }
+}
+
+/// The values of a part as `see` changes them: kind, text, attributes, style.
+pub fn State.looked(s: State, id: Id, see: See) -> Looked {
+    let out = Looked { kind: "", text: "", attrs: [], css: "" }
+    let styles: Vec<Style> = []
+    for key in s.keys(id) {
+        let got = s.json(id, key)
+        if got is .Some(v) { take_value(mut out, mut styles, key, v) }
+    }
+    if see.changes.len() > 0 {
+        let own = "$id:"
+        for k in see.changes.keys_view() {
+            if k.starts_with(own) {
+                let v: Option<view std.json.Value> = see.changes.get_view(k)
+                if v is .Some(value) { take_value(mut out, mut styles, k[own.len()..].clone(), value) }
+            }
+        }
+    }
+    styles.sort_by { a, b => if a.place < b.place { Ordering.Less } else if a.place > b.place { Ordering.Greater } else { a.prop.cmp(b.prop) } }
+    for i in 0..styles.len() {
+        if i > 0 { out.css.push(";") }
+        let prop = styles[i].prop.clone()
+        let cut: Option<u64> = try prop.find("~")
+        out.css.push(prop[..cut ?? prop.len()])
+        out.css.push(":")
+        out.css.push(styles[i].value)
+    }
+    out
+}
+
+/// What a copy of a component changes: its own values on the outermost element, and those of the parts inside.
+priv fn State.copy_see(s: State, id: Id, main: Id, see: See) -> See {
+    let changes: Map<str, std.json.Value> = Map.new()
+    let settings: Map<str, str> = Map.new()
+    let props = try std.json.Value.parse(s.get(main, "@data-o-props") ?? "")
+    if props is .Ok(list) && list is .List { items } {
+        for i in 0..items.len() {
+            settings.insert(shown_value(items[i], "name"), shown_value(items[i], "default"))
+        }
+    }
+    for key in s.keys(id) {
+        if s.text_of(id, key) is .Some(_) { continue }
+        let got = s.json(id, key)
+        if got is .Some(v) { take_change(mut changes, mut settings, main, key, v) }
+    }
+    // A copy inside a copy: the outer one may change parts of it too.
+    let inside = "$id/"
+    for k in see.changes.keys_view() {
+        if k.starts_with(inside) {
+            let got: Option<view std.json.Value> = see.changes.get_view(k)
+            if got is .Some(v) {
+                let name = "o:"
+                name.push(k[inside.len()..])
+                take_change(mut changes, mut settings, main, name, v)
+            }
+        }
+    }
+    let own = "$id:"
+    for k in see.changes.keys_view() {
+        if k.starts_with(own) {
+            let got: Option<view std.json.Value> = see.changes.get_view(k)
+            if got is .Some(v) { take_change(mut changes, mut settings, main, k[own.len()..].clone(), v) }
+        }
+    }
+    let path = see.path.clone()
+    path.push("$id/")
+    See { ids: see.ids, source: see.source, path, changes, settings, copy: .Some((id, main)), deep: see.deep + 1 }
+}
+
+priv fn shown_value(p: std.json.Value, key: str) -> str {
+    let found = p.get_view(key)
+    let .Some(v) = found else { return "" }
+    match v {
+        .Str(x) => x.clone(),
+        .Null => "",
+        _ => std.json.encode(v),
+    }
+}
+
+priv fn take_change(mut changes: Map<str, std.json.Value>, mut settings: Map<str, str>, main: Id, k: str, v: std.json.Value) {
+    if k.starts_with("o:") {
+        changes.insert(k[2..].clone(), v.clone())
+    } else if k.starts_with("p:") && v is .Str(x) {
+        settings.insert(k[2..].clone(), x.clone())
+    } else if k.starts_with("@") || k.starts_with("$$") {
+        let name = "$main:"
+        name.push(k)
+        changes.insert(name, v.clone())
+    }
+}
+
+priv fn State.shows(s: State, see: See, name: str) -> bool {
+    let v: Option<str> = see.settings.get_cloned(name)
+    v is .Some(x) && x != "" && x != "false"
+}
+
+pub fn State.write(s: State, id: Id, raw: bool, mut out: str, see: See) {
+    let l = s.looked(id, see)
+    match l.kind {
+        "#rule" => {
+            out.push(l.text)
+            let inside = s.children(id)
+            if !l.css.is_empty() || inside.len() > 0 || !(l.text.ends_with(";") || l.text.ends_with("*/")) {
+                out.push("{")
+                out.push(l.css)
+                if !l.css.is_empty() && inside.len() > 0 { out.push(";") }
+                for c in inside { s.write(c, true, mut out, see) }
+                out.push("}")
+            }
+            out.push("\n")
+        },
+        "#text" => if raw { out.push(l.text) } else { out.push(plain_text(l.text)) },
+        "#comment" => {
+            out.push("<!--")
+            out.push(l.text)
+            out.push("-->")
+        },
+        "#doctype" => {
+            out.push("<!DOCTYPE ")
+            out.push(l.text)
+            out.push(">")
+        },
+        "#use" => {
+            let of: Option<Id> = Id.parse(s.get(id, "of") ?? "")
+            if of is .Some(main) && see.deep < 8 && s.has(main) {
+                let inner = s.copy_see(id, main, see)
+                s.write(main, false, mut out, inner)
+            }
+        },
+        _ => s.element(id, l, mut out, see),
+    }
+}
+
+priv fn State.element(s: State, id: Id, l: Looked, mut out: str, see: See) {
+    let tag = l.kind.clone()
+    let attrs = l.attrs.clone()
+    if see.copy is .Some(_) {
+        let only = attr_of(attrs, "data-o-if")
+        if only is .Some(want) {
+            let cut: Option<u64> = try want.find("=")
+            let shown = if cut is .Some(at) {
+                let v: Option<str> = see.settings.get_cloned(want[..at].clone())
+                v is .Some(x) && x == want[at + 1..].clone()
+            } else if want.starts_with("!") {
+                !s.shows(see, want[1..].clone())
+            } else {
+                s.shows(see, want)
+            }
+            if !shown { return }
+        }
+    }
+    let inner: Option<str> = .None
+    let own = "$id:inner"
+    let changed: Option<view std.json.Value> = see.changes.get_view(own)
+    if changed is .Some(v) && v is .Str(x) { inner = .Some(x.clone()) }
+    if see.copy is .Some(_) {
+        let binds = attr_of(attrs, "data-o-bind") ?? ""
+        for b in binds.split(" ") {
+            let cut: Option<u64> = try b.find(":")
+            let .Some(at) = cut else { continue }
+            let what = b[..at].clone()
+            let set: Option<str> = see.settings.get_cloned(b[at + 1..].clone())
+            let .Some(v) = set else { continue }
+            if what == "text" {
+                if inner is .None { inner = .Some(plain_text(v)) }
+            } else {
+                set_attr(mut attrs, what, v)
+            }
+        }
+    }
+    let of_copy: Option<(Id, Id)> = see.copy
+    let at_main = of_copy is .Some(c) && c.1 == id
+    if at_main {
+        if of_copy is .Some(c) {
+            drop_attr(mut attrs, "data-o-component")
+            drop_attr(mut attrs, "data-o-props")
+            if see.ids || see.source {
+                set_attr(mut attrs, "data-o-copy", "${c.1}")
+                let tail = "${c.0}/"
+                let path: str = if see.path.ends_with(tail) { see.path[..see.path.len() - tail.len()].clone() } else { "" }
+                path.push("${c.0}")
+                set_attr(mut attrs, "data-o", path)
+            }
+        }
+    } else if see.ids || (see.source && of_copy is .None && attr_of(attrs, "data-o-component") is .Some(_)) {
+        let path = see.path.clone()
+        path.push("$id")
+        set_attr(mut attrs, "data-o", path)
+    }
+    if !l.css.is_empty() { set_attr(mut attrs, "style", l.css) }
+    out.push("<")
+    out.push(tag)
+    for a in attrs {
+        out.push(" ")
+        out.push(a.0)
+        out.push("=\"")
+        out.push(a.1.replace("&", "&amp;").replace("\"", "&quot;"))
+        out.push("\"")
+    }
+    out.push(">")
+    for e in EMPTY {
+        if e == tag { return }
+    }
+    let raw = tag == "style" || tag == "script"
+    let mine: Vec<Id> = []
+    let slot = attr_of(attrs, "data-o-slot")
+    if slot is .Some(name) && see.copy is .Some(c) {
+        for kid in s.children(c.0) {
+            if s.says(kid, "@slot", name) { mine.push(kid) }
+        }
+    }
+    if mine.len() > 0 {
+        let fresh = See.plain(see.ids, see.source)
+        fresh.deep = see.deep
+        for k in mine { s.write(k, raw, mut out, fresh) }
+    } else if inner is .Some(html) {
+        out.push(html)
+    } else {
+        for k in s.children(id) { s.write(k, raw, mut out, see) }
+    }
+    out.push("</")
+    out.push(tag)
+    out.push(">")
+}
+
+/// The HTML of everything in a part. `ids`: for the screen, where every element says which part it is.
+pub fn State.html(s: State, id: Id, ids: bool) -> str {
+    let out = ""
+    let see = See.plain(ids, false)
+    for c in s.children(id) { s.write(c, false, mut out, see) }
+    out
+}
+
+/// The HTML of a part itself.
+pub fn State.outer(s: State, id: Id, ids: bool) -> str {
+    let out = ""
+    let see = See.plain(ids, false)
+    s.write(id, false, mut out, see)
+    out
+}
+
+/// The HTML of a frame or part for somebody who is going to change it. What must be known again when it comes back
+/// says who it is: a component, and a copy of one.
+pub fn State.source(s: State, id: Id) -> str {
+    let out = ""
+    let see = See.plain(false, true)
+    if s.says(id, "k", "frame") {
+        for c in s.children(id) { s.write(c, false, mut out, see) }
+    } else {
+        s.write(id, false, mut out, see)
+    }
+    out
+}
+
+/// The first copy of a component in this HTML in which something was changed: that belongs to the component.
+pub fn State.strange(s: State, nodes: Vec<Node>) -> Option<Id> {
+    for i in 0..nodes.len() {
+        if nodes[i].id is .Some(id) && nodes[i].kind == "#use" && nodes[i].kids.len() > 0 && s.has(id) {
+            let up: Option<Place> = s.parent(id)
+            let inside: str = if up is .Some(p) && p is .In(holder) { s.kind(holder) } else { "body" }
+            let now = piece(s.source(id), inside)
+            let same = now.len() > 0 && now[0].kids.len() > 0 && now[0].kids[0].same(nodes[i].kids[0])
+            if !same { return .Some(id) }
+            continue
+        }
+        let inner = s.strange(nodes[i].kids)
+        if inner is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// The same for a part in a copy of a component: "copy/part".
+pub fn State.within_copy(s: State, path: str) -> Option<str> {
+    let parts = path.split("/")
+    if parts.len() < 2 { return .None }
+    let see = See.plain(false, false)
+    for i in 0..parts.len() - 1 {
+        let copy = Id.parse(parts[i])
+        let .Some(c) = copy else { return .None }
+        let of = Id.parse(s.get(c, "of") ?? "")
+        let .Some(main) = of else { return .None }
+        see = s.copy_see(c, main, see)
+    }
+    let last = Id.parse(parts[parts.len() - 1])
+    let .Some(part) = last else { return .None }
+    let out = ""
+    s.write(part, false, mut out, see)
+    .Some(out)
+}
+
+pub fn State.css(s: State, style: Id) -> str {
+    let out = ""
+    let see = See.plain(false, false)
+    for c in s.children(style) { s.write(c, true, mut out, see) }
+    out
+}

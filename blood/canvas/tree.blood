@@ -1,0 +1,435 @@
+/// Changing the tree: each of these is a few operations on the state.
+namespace design.canvas
+
+pub fn State.has(s: State, id: Id) -> bool {
+    s.at.contains(id)
+}
+
+/// Everything right under a part, in its order.
+pub fn State.kids_of(s: State, place: Place) -> Vec<Id> {
+    let found = s.holder(place)
+    let .Some(i) = found else { return [] }
+    [s.parts[k].id for k in s.parts[i].kids]
+}
+
+pub fn State.children(s: State, id: Id) -> Vec<Id> {
+    s.kids_of(.In(id))
+}
+
+pub fn State.count(s: State, place: Place) -> u64 {
+    let found = s.holder(place)
+    let .Some(i) = found else { return 0 }
+    s.parts[i].kids.len()
+}
+
+/// Where a part stands, when it is there.
+pub fn State.parent(s: State, id: Id) -> Option<Place> {
+    let found = s.find(id)
+    let .Some(i) = found else { return .None }
+    .Some(s.place(i))
+}
+
+/// The value of a part under this key, when there is one.
+pub fn State.val(s: State, id: Id, key: str) -> Option<view Val> {
+    let found = s.find(id)
+    let .Some(i) = found else { return .None }
+    let at = s.entry_at(i, key)
+    let .Some(k) = at else { return .None }
+    match s.parts[i].vals[k].val {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+/// The keys that have a value.
+pub fn State.keys(s: State, id: Id) -> Vec<str> {
+    let found = s.find(id)
+    let .Some(i) = found else { return [] }
+    let out: Vec<str> = []
+    for k in 0..s.parts[i].keys.len() {
+        if s.parts[i].vals[k].val is .Some(_) { out.push(s.parts[i].keys[k].clone()) }
+    }
+    out
+}
+
+/// A value as JSON: a text is its letters.
+pub fn State.json(s: State, id: Id, key: str) -> Option<std.json.Value> {
+    let found = s.val(id, key)
+    let .Some(v) = found else { return .None }
+    match v {
+        .Json(j) => .Some(j.clone()),
+        .Text(t) => .Some(.Str(s.letters(t))),
+    }
+}
+
+/// A value as text: a string, the value of a style, or the letters.
+pub fn State.get(s: State, id: Id, key: str) -> Option<str> {
+    let found = s.val(id, key)
+    let .Some(v) = found else { return .None }
+    match v {
+        .Json(j) => match j {
+            .Str(x) => .Some(x.clone()),
+            .List { items } => {
+                if items.len() < 2 { return .None }
+                match items[1] {
+                    .Str(x) => .Some(x.clone()),
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        },
+        .Text(t) => .Some(s.letters(t)),
+    }
+}
+
+pub fn State.number(s: State, id: Id, key: str) -> Option<f64> {
+    let found = s.val(id, key)
+    let .Some(v) = found else { return .None }
+    match v {
+        .Json(j) => j.as_f64(),
+        .Text(_) => .None,
+    }
+}
+
+/// Whether a part's key is this text.
+pub fn State.says(s: State, id: Id, key: str, want: str) -> bool {
+    let got = s.get(id, key)
+    got is .Some(g) && g == want
+}
+
+pub fn State.kind(s: State, id: Id) -> str {
+    s.get(id, "k") ?? ""
+}
+
+/// This part and everything in it, in order.
+pub fn State.under(s: State, id: Id) -> Vec<Id> {
+    let out: Vec<Id> = []
+    let next: Vec<Id> = [id]
+    loop {
+        let got = try next.pop()
+        let .Ok(one) = got else { break }
+        out.push(one)
+        let kids = s.children(one)
+        kids.reverse()
+        next.append_copy(kids)
+    }
+    out
+}
+
+/// Whether a part or anything in it is of this kind.
+pub fn State.holds(s: State, id: Id, kind: str) -> bool {
+    for one in s.under(id) {
+        if s.says(one, "k", kind) { return true }
+    }
+    false
+}
+
+/// The nearest part above (or this one) that is of this kind.
+pub fn State.above_kind(s: State, id: Id, kind: str) -> Option<Id> {
+    let at = id
+    loop {
+        if s.says(at, "k", kind) { return .Some(at) }
+        let up = s.parent(at)
+        let .Some(p) = up else { return .None }
+        match p {
+            .In(x) => at = x,
+            _ => return .None,
+        }
+    }
+}
+
+/// Whether `id` is `above` or stands somewhere in it.
+pub fn State.inside(s: State, id: Id, above: Id) -> bool {
+    let a = s.find(id)
+    let b = s.find(above)
+    let .Some(i) = a else { return false }
+    let .Some(j) = b else { return false }
+    s.within(i, j)
+}
+
+pub fn State.frame_of(s: State, id: Id) -> Option<Id> {
+    s.above_kind(id, "frame")
+}
+
+/// Every part there is, the undone ones left out.
+pub fn State.all_parts(s: State) -> Vec<Id> {
+    let out: Vec<Id> = []
+    for i in 2..s.parts.len() {
+        if !s.within(i, GONE) { out.push(s.parts[i].id) }
+    }
+    out
+}
+
+/// A position between two others (`low` empty: before everything; `high` empty: after everything). Never ends in 0.
+pub fn between(low: [u8], high: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let last = high.len() == 0
+    let open = last
+    if low.len() == 0 && open {
+        out.push(128)
+        return out
+    }
+    let i: u64 = 0
+    loop {
+        let a: u64 = if i < low.len() { low[i].to_u64() } else { 0 }
+        let b: u64 = 256
+        if !open { b = if i < high.len() { high[i].to_u64() } else { 0 } }
+        if a == b {
+            out.push(a.to_u8())
+        } else if b > a + 1 {
+            let pick = if last { a + 1 } else if low.len() == 0 { b - 1 } else { a + (b - a) / 2 }
+            out.push(pick.to_u8())
+            return out
+        } else {
+            out.push(a.to_u8())
+            open = true
+        }
+        i += 1
+    }
+}
+
+/// Positions for something that is to stand at `at` among the children; `skip` is the part itself when it moves.
+priv fn Doc.position(mut d: Doc, holder: u64, at: u64, skip: Option<u64>) -> Vec<u8> {
+    let kids: Vec<u64> = []
+    for k in d.state.parts[holder].kids {
+        if skip is .Some(x) && x == k { continue }
+        kids.push(k)
+    }
+    let low: Vec<u8> = if at == 0 { [] } else { d.state.parts[kids[at - 1]].pos.clone() }
+    if at == kids.len() { return between(low, []) }
+    let high = d.state.parts[kids[at]].pos.clone()
+    if at == 0 || compare(low, high) is .Less { return between(low, high) }
+    // Two made a part at the same position: those after it get room again.
+    let same: Vec<Id> = []
+    let j = at
+    while j < kids.len() && compare(d.state.parts[kids[j]].pos, low) is .Equal {
+        same.push(d.state.parts[kids[j]].id)
+        j += 1
+    }
+    let top: Vec<u8> = if j < kids.len() { d.state.parts[kids[j]].pos.clone() } else { [] }
+    let mine = between(low, top)
+    let last = mine.clone()
+    for id in same {
+        let next = between(last, top)
+        let from = d.state.parent(id) ?? .Gone
+        let _ = d.act(.Move { part: id, from, to: from, pos: next.clone() })
+        last = next
+    }
+    mine
+}
+
+/// A new part, without values yet. `at`: its place among the others, or the end.
+pub fn Doc.create(mut d: Doc, parent: Place, at: Option<u64>) -> Id {
+    let holder = d.state.holder(parent) ?? GONE
+    let count = d.state.parts[holder].kids.len()
+    let place = std.num.min<u64>(at ?? count, count)
+    let pos = d.position(holder, place, .None)
+    d.act(.Make { up: parent, pos })
+}
+
+/// A new part of this kind.
+pub fn Doc.part(mut d: Doc, parent: Place, kind: str, at: Option<u64>) -> Id {
+    let id = d.create(parent, at)
+    d.set(id, "k", .Str(kind.clone()))
+    id
+}
+
+/// Moves a part; `at` is its place among the others once it stands there, `.None` the end. False when that cannot be.
+pub fn Doc.move_to(mut d: Doc, part: Id, parent: Place, at: Option<u64>) -> bool {
+    let found = d.state.find(part)
+    let .Some(i) = found else { return false }
+    let target = d.state.holder(parent)
+    let .Some(h) = target else { return false }
+    if h != TOP && h != GONE && d.state.within(h, i) { return false }
+    let mine = d.state.parts[i].up == h
+    let count = d.state.parts[h].kids.len()
+    if mine { count -= 1 }
+    let place = std.num.min<u64>(at ?? count, count)
+    if mine {
+        for k in 0..d.state.parts[h].kids.len() {
+            if d.state.parts[h].kids[k] == i {
+                if k == place { return true }
+                break
+            }
+        }
+    }
+    let pos = d.position(h, place, .Some(i))
+    let from = d.state.place(i)
+    let _ = d.act(.Move { part, from, to: parent, pos })
+    true
+}
+
+/// Writes a value, when it says something else than what is there.
+pub fn Doc.set(mut d: Doc, id: Id, key: str, move value: std.json.Value) {
+    let found = d.state.val(id, key)
+    if found is .Some(v) && v is .Json(old) && same_json(old, value) { return }
+    let _ = d.act(.Set { part: id, key: key.clone(), val: .Json(move value) })
+}
+
+priv fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Number(_) && b is .Number(_) { return a.as_f64() == b.as_f64() }
+    a == b
+}
+
+pub fn Doc.remove(mut d: Doc, id: Id, key: str) {
+    if d.state.val(id, key) is .Some(_) {
+        let _ = d.act(.Set { part: id, key: key.clone(), val: .Remove })
+    }
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let n: u32 = c
+        out.push(n)
+    }
+    out
+}
+
+priv fn push_letters(mut out: str, v: Vec<u32>, from: u64, to: u64) {
+    for i in from..to { std.text.push_scalar(mut out, v[i]) }
+}
+
+fn add_run(mut runs: Vec<Run>, id: Id) {
+    let n = runs.len()
+    if n > 0 && runs[n - 1].id.peer == id.peer && runs[n - 1].id.counter + runs[n - 1].len == id.counter {
+        runs[n - 1].len += 1
+    } else {
+        runs.push(Run { id, len: 1 })
+    }
+}
+
+/// Makes a text say this, letter by letter: what stayed keeps its letters.
+pub fn Doc.retype(mut d: Doc, text: Id, to: str) {
+    let found: Option<u64> = d.state.text_at.get_cloned(text)
+    let .Some(t) = found else { return }
+    let old: Vec<u32> = []
+    let ids: Vec<Id> = []
+    for l in d.state.texts[t].letters {
+        if !l.hidden {
+            old.push(l.ch)
+            ids.push(l.id)
+        }
+    }
+    let new = scalars(to)
+    let n = old.len()
+    let m = new.len()
+    let front: u64 = 0
+    while front < n && front < m && old[front] == new[front] { front += 1 }
+    let back: u64 = 0
+    while back < n - front && back < m - front && old[n - 1 - back] == new[m - 1 - back] { back += 1 }
+    let a = n - front - back
+    let b = m - front - back
+    if a == 0 && b == 0 { return }
+    // The longest common part of the middle, counted from its end. Very long middles are simply typed anew.
+    let big = a * b > 4_000_000
+    let width = b + 1
+    let table: Vec<u32> = Vec.filled(if big { 0 } else { (a + 1) * width }, 0)
+    if !big {
+        for x in 0..a {
+            let i = a - 1 - x
+            for y in 0..b {
+                let j = b - 1 - y
+                table[i * width + j] = if old[front + i] == new[front + j] {
+                    table[(i + 1) * width + j + 1] + 1
+                } else {
+                    std.num.max<u32>(table[(i + 1) * width + j], table[i * width + j + 1])
+                }
+            }
+        }
+    }
+    let after: Option<Id> = if front == 0 { .None } else { .Some(ids[front - 1]) }
+    let gone: Vec<Run> = []
+    let typed = ""
+    let typed_len: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a || j < b {
+        let keep = !big && i < a && j < b && old[front + i] == new[front + j]
+        let type_it = !keep && j < b && (i >= a || (!big && table[i * width + j + 1] >= table[(i + 1) * width + j]))
+        if type_it {
+            std.text.push_scalar(mut typed, new[front + j])
+            typed_len += 1
+            j += 1
+            continue
+        }
+        if typed_len > 0 {
+            let id = d.act(.Type { text, after, s: typed.clone() })
+            after = .Some(Id { peer: id.peer, counter: id.counter + typed_len - 1 })
+            typed = ""
+            typed_len = 0
+        }
+        if keep {
+            after = .Some(ids[front + i])
+            j += 1
+        } else {
+            add_run(mut gone, ids[front + i])
+        }
+        i += 1
+    }
+    if typed_len > 0 {
+        let _ = d.act(.Type { text, after, s: typed.clone() })
+    }
+    if gone.len() > 0 {
+        let _ = d.act(.Mark { text, runs: gone, hidden: true })
+    }
+}
+
+/// Takes `many` letters away from letter `from` on, and types others there. False when that is not in the text.
+pub fn Doc.words(mut d: Doc, text: Id, from: u64, many: u64, typed: str) -> bool {
+    let found: Option<u64> = d.state.text_at.get_cloned(text)
+    let .Some(t) = found else { return false }
+    let ids: Vec<Id> = []
+    for l in d.state.texts[t].letters {
+        if !l.hidden { ids.push(l.id) }
+    }
+    if from > ids.len() || many > ids.len() - from { return false }
+    if many > 0 {
+        let gone: Vec<Run> = []
+        for i in from..from + many { add_run(mut gone, ids[i]) }
+        let _ = d.act(.Mark { text, runs: gone, hidden: true })
+    }
+    if typed.len() > 0 {
+        let after: Option<Id> = if from == 0 { .None } else { .Some(ids[from - 1]) }
+        let _ = d.act(.Type { text, after, s: typed.clone() })
+    }
+    true
+}
+
+/// The text of a part's key, when it is kept letter by letter.
+pub fn State.text_of(s: State, id: Id, key: str) -> Option<Id> {
+    let found = s.val(id, key)
+    let .Some(v) = found else { return .None }
+    match v {
+        .Text(t) => .Some(t),
+        .Json(_) => .None,
+    }
+}
+
+/// Whether there is nothing but space in it.
+pub fn blank(s: str) -> bool {
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+/// Writes what a piece of HTML says. Text that people write is kept letter by letter, so that two can write in
+/// it. Everything else is one value.
+pub fn Doc.value(mut d: Doc, id: Id, key: str, value: Option<std.json.Value>) {
+    let .Some(new) = value else {
+        d.remove(id, key)
+        return
+    }
+    let text = d.state.text_of(id, key)
+    if text is .Some(t) && new is .Str(s) {
+        d.retype(t, s)
+        return
+    }
+    if key == "t" && d.state.val(id, key) is .None && d.state.says(id, "k", "#text") && new is .Str(s) && !blank(s) {
+        let t = d.act(.Set { part: id, key: "t", val: .NewText })
+        let _ = d.act(.Type { text: t, after: .None, s: s.clone() })
+        return
+    }
+    d.set(id, key, new.clone())
+}

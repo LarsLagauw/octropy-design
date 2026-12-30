@@ -1,0 +1,234 @@
+/// Pictures and PDFs of frames: a second webview that nobody sees draws a frame by itself and gives the picture. It is only
+/// there while there is something to draw. A frame that hangs costs no more than its own picture.
+namespace design.app
+
+/// What a picture is for.
+enum Then {
+    /// The page that asked for it.
+    Reply { task: u64 }
+    /// The small picture of a canvas, for the list.
+    Keep { task: u64, file: str }
+    /// One page of a PDF.
+    Page { batch: u64, at: u64 }
+    /// An agent that waits (agents.blood).
+    Agent { call: u64 }
+}
+
+struct Job {
+    /// The address after `still/`: `<canvas>/<frame>`, with `?…`.
+    what: str
+    /// The size of the page, and the part of it to take.
+    w: f64
+    h: f64
+    x: f64
+    y: f64
+    cw: f64
+    ch: f64
+    scale: f64
+    pdf: bool
+    /// No picture, but what an agent wants to know of it, as JSON. The text is a layer to look at only, or empty.
+    look: Option<str>
+    then: Then
+}
+
+struct Batch {
+    pages: Vec<Option<Vec<u8>>>
+    failed: Option<str>
+    left: u64
+    then: Then
+}
+
+struct Studio {
+    open: bool
+    queue: Vec<Job>
+    now: Option<Job>
+    /// Which picture is being made. The number tells an old answer from the one we wait for.
+    count: u64
+    batches: Map<u64, Batch>
+}
+
+priv const PATIENCE: u64 = 15000
+priv const IDLE: u64 = 20000
+
+fn Studio.new() -> Studio {
+    Studio { open: false, queue: [], now: .None, count: 0, batches: Map.new() }
+}
+
+/// A side of a frame; one that says nothing sensible gets a size to be seen.
+priv fn side(n: Option<f64>) -> f64 {
+    match n { .Some(v) => if v >= 1.0 { v } else { 100.0 }, .None => 100.0 }
+}
+
+/// The frame of `ask` as a job: `{ c, frame, scale, only: a layer, clip: [x, y, w, h], look }`.
+fn App.job_for(mut app: App, ask: std.json.Value, frame: str, pdf: bool, move then: Then) -> Result<Job, (str, Then)> {
+    let c = whole(ask, "c") ?? std.u64.MAX
+    let found: Option<u64> = app.place(c)
+    let .Some(i) = found else { return .Err(("that canvas is not open", then)) }
+    let .Some(id) = design.canvas.Id.parse(frame) else { return .Err(("no such frame", then)) }
+    let w = side(app.canvases[i].canvas.number(id, "w"))
+    let h = side(app.canvases[i].canvas.number(id, "h"))
+    let clip = things(ask, "clip")
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let cw = w
+    let ch = h
+    if clip.len() >= 4 {
+        if clip[0].as_f64() is .Some(a) && clip[1].as_f64() is .Some(b) && clip[2].as_f64() is .Some(cc) && clip[3].as_f64() is .Some(d) {
+            x = a
+            y = b
+            cw = std.f64.max(cc, 1.0)
+            ch = std.f64.max(d, 1.0)
+        }
+    }
+    // Not more dots than a computer can hold.
+    let scale = std.f64.min(std.f64.min(std.f64.max(std.f64.min(num(ask, "scale") ?? 1.0, 4.0), 0.05), std.f64.sqrt(100_000_000.0 / (cw * ch))), 16000.0 / std.f64.max(cw, ch))
+    let only: str = match maybe_word(ask, "only") { .Some(o) => "?only=$o", .None => "" }
+    let look: Option<str> = if yes(ask, "look") { .Some(word(ask, "only")) } else { .None }
+    .Ok(Job { what: "$c/$frame$only", w: w, h: h, x: x, y: y, cw: cw, ch: ch, scale: scale, pdf: pdf, look: look, then: then })
+}
+
+/// Pictures. `{ c, frame, … }` is one PNG; with `pdf: [frames]` they are the pages of one PDF.
+fn App.shoot(mut app: App, ask: std.json.Value, move then: Then) needs { Sys, design.host.Host } {
+    if at(ask, "pdf").is_array() {
+        let frames: Vec<str> = []
+        for f in things(ask, "pdf") {
+            if frames.len() < 40 && f.as_str() is .Some(s) { frames.push(s) }
+        }
+        if frames.is_empty() {
+            app.deliver(move then, .Err("There is nothing to make a PDF of."))
+            return
+        }
+        let batch = app.tag()
+        let pages: Vec<Option<Vec<u8>>> = Vec.filled(frames.len(), .None)
+        app.studio.batches.insert(batch, Batch { pages: pages, failed: .None, left: frames.len(), then: then })
+        for n in 0..frames.len() {
+            app.queue_job(ask, frames[n], true, .Page { batch: batch, at: n })
+        }
+    } else {
+        app.queue_job(ask, word(ask, "frame"), false, move then)
+    }
+    app.next_job()
+}
+
+fn App.queue_job(mut app: App, ask: std.json.Value, frame: str, pdf: bool, move then: Then) needs { Sys, design.host.Host } {
+    match app.job_for(ask, frame, pdf, move then) {
+        .Ok(job) => app.studio.queue.push(job)
+        .Err((why, back)) => app.deliver(move back, .Err(why))
+    }
+}
+
+fn App.next_job(mut app: App) needs { Sys, design.host.Host } {
+    if app.studio.now.is_some() { return }
+    if app.studio.queue.is_empty() {
+        if app.studio.open {
+            let tag = app.tag()
+            app.waiting.insert(tag, .Idle { job: app.studio.count })
+            design.host.Host.after(IDLE, tag)
+        }
+        return
+    }
+    let job = app.studio.queue.remove(0) catch { std.NotFound { .. } => return }
+    app.studio.count += 1
+    let n = app.studio.count
+    if !app.studio.open {
+        design.host.Host.open_studio()
+        app.studio.open = true
+    }
+    design.host.Host.studio_size(job.w, job.h, if job.pdf { 1.0 } else { job.scale })
+    let sign: str = if job.what.contains("?") { "&" } else { "?" }
+    design.host.Host.load(.Studio, "${HOME}still/${job.what}${sign}n=$n")
+    app.studio.now = .Some(job)
+    let tag = app.tag()
+    app.waiting.insert(tag, .Patience { job: n })
+    design.host.Host.after(PATIENCE, tag)
+}
+
+/// All is loaded. Fonts and a last bit of drawing may still take a moment; then the page says its number.
+fn App.studio_loaded(app: App, url: str) needs { design.host.Host } {
+    let n = app.studio.count
+    if url.ends_with("n=$n") {
+        design.host.Host.eval(.Studio, "document.fonts.ready.then(()=>setTimeout(()=>window.ipc.postMessage('$n'),80))")
+    }
+}
+
+/// The page says that it is drawn: `said` = which.
+fn App.studio_drawn(mut app: App, said: str) needs { Sys, design.host.Host } {
+    let n = app.studio.count
+    if said != "$n" { return }
+    let taken = std.mem.take(mut app.studio.now)
+    let .Some(job) = taken else { return }
+    if job.look is .Some(only) {
+        design.host.Host.ask_eval(.Studio, "${own_text("inspect.js").trim()}(${text(only).encode()})", n)
+    } else if job.pdf {
+        design.host.Host.pdf(job.x, job.y, job.cw, job.ch, n)
+    } else {
+        design.host.Host.snapshot(job.x, job.y, job.cw, job.ch, (job.cw * job.scale).round(), n)
+    }
+    app.studio.now = .Some(move job)
+}
+
+fn App.studio_done(mut app: App, n: u64, move result: Result<Vec<u8>, str>) needs { Sys, design.host.Host } {
+    if app.studio.count != n || app.studio.now.is_none() { return }
+    let taken = std.mem.take(mut app.studio.now)
+    let .Some(job) = taken else { return }
+    app.deliver(job.then.clone(), move result)
+    app.next_job()
+}
+
+fn App.studio_patience(mut app: App, n: u64) needs { Sys, design.host.Host } {
+    if app.studio.count != n || app.studio.now.is_none() { return }
+    design.host.Host.close(.Studio)
+    app.studio.open = false
+    app.studio_done(n, .Err("The frame took too long to draw."))
+}
+
+fn App.studio_idle(mut app: App, n: u64) needs { design.host.Host } {
+    if app.studio.count != n || app.studio.now.is_some() || !app.studio.open { return }
+    design.host.Host.close(.Studio)
+    app.studio.open = false
+}
+
+fn App.deliver(mut app: App, move then: Then, move result: Result<Vec<u8>, str>) needs { Sys, design.host.Host } {
+    match move then {
+        .Reply { task } => match move result {
+            .Ok(b) => design.host.Host.respond(task, 200, "application/octet-stream", "", b)
+            .Err(e) => design.host.Host.respond(task, 500, "text/plain; charset=utf-8", "", std.bytes.of_str(e))
+        }
+        .Keep { task, file } => match move result {
+            .Ok(b) => {
+                let kept = try {
+                    make_folder(folder_of(file))?
+                    write_file(file, b)?
+                }
+                let _ = kept
+                design.host.Host.respond(task, 200, "application/json", "", std.bytes.of_str("null"))
+            }
+            .Err(e) => design.host.Host.respond(task, 500, "text/plain; charset=utf-8", "", std.bytes.of_str(e))
+        }
+        .Page { batch, at } => app.page_done(batch, at, move result)
+        .Agent { call } => app.agent_picture(call, move result)
+    }
+}
+
+fn App.page_done(mut app: App, batch: u64, at: u64, move result: Result<Vec<u8>, str>) needs { Sys, design.host.Host } {
+    let found = app.studio.batches.remove(batch)
+    let .Some(all) = found else { return }
+    match move result {
+        .Ok(b) => all.pages[at] = .Some(b)
+        .Err(e) => all.failed = .Some(e)
+    }
+    all.left -= 1
+    if all.left > 0 {
+        app.studio.batches.insert(batch, move all)
+        return
+    }
+    let whole: Result<Vec<u8>, str> = match all.failed.clone() {
+        .Some(e) => .Err(e)
+        .None => {
+            let pages: Vec<Vec<u8>> = []
+            for p in all.pages { if p is .Some(b) { pages.push(b.clone()) } }
+            join(pages)
+        }
+    }
+    app.deliver(all.then.clone(), move whole)
+}

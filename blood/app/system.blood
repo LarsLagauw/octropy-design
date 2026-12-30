@@ -1,0 +1,63 @@
+/// What differs per system: `main`, and the two functions of ours that the system calls, each with the layer of the system
+/// it was built for.
+namespace design.app
+
+fn main() -> u8 {
+    provide { std.sys.Host, Own } {
+        match std.os.target() {
+            .Linux => {
+                let list = design.host.open_gtk()
+                provide { design.host.Gtk } {
+                    provide { design.host.Linux(list) } { run() }
+                }
+            }
+            .Windows => {
+                let list = design.host.open_win()
+                provide { design.host.Win } {
+                    provide { design.host.Windows(list) } { run() }
+                }
+            }
+            _ => {
+                let list = design.host.open_queue()
+                provide { design.host.MacSystem } {
+                    provide { design.host.Mac(list) } { run() }
+                }
+            }
+        }
+    }
+}
+
+/// Called on the main thread whenever something waits.
+@c_fn("design_pump")
+pub fn pump(list: u64) {
+    provide { Sys } {
+        match std.os.target() {
+            .Linux => {
+                provide { design.host.Gtk } {
+                    provide { design.host.Linux(list) } { turn() }
+                }
+            }
+            .Windows => {
+                provide { design.host.Win } {
+                    provide { design.host.Windows(list) } { turn() }
+                }
+            }
+            _ => {
+                provide { design.host.MacSystem } {
+                    provide { design.host.Mac(list) } { turn() }
+                }
+            }
+        }
+    }
+}
+
+/// Called on another thread: makes certain that what was written is on the disk.
+@c_fn("design_work")
+pub fn work(ctx: u64) {
+    provide { std.sys.Host } {
+        let taken = std.hot.try_box_into_inner<str>(ctx)
+        if taken is .Some(path) {
+            design.canvas.sync_file(path) catch { design.canvas.Failed { .. } => () }
+        }
+    }
+}

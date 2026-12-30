@@ -1,4 +1,4 @@
-// What every part of the page shares: the state, speaking with Rust, and small helpers.
+// What every part of the page shares: the state, speaking with the program, and small helpers.
 import { icons } from './icons.js'
 
 export const MIN = 0.08, MAX = 16, RULER = 20, TOP = 40
@@ -25,7 +25,7 @@ const ears = {}
 export const on = (what, f) => (ears[what] ??= []).push(f)
 export const tell = (what, data) => ears[what]?.map(f => f(data))
 
-/* ---- speaking with Rust ---- */
+/* ---- speaking with the program ---- */
 
 const key = document.querySelector('meta[name=key]').content
 export async function ask(what, data, raw) {
@@ -57,7 +57,7 @@ export const back = redo => last = last.catch(() => 0).then(async () => {
   tell('changed', changed)
   await S.settled?.()
 })
-// Rust says something by itself: an agent or somebody elsewhere changed the canvas.
+// The program says something by itself: an agent or somebody elsewhere changed the canvas.
 globalThis.heard = message => { if (message.c === undefined || message.c === S.c) for (const [k, v] of Object.entries(message)) if (k !== 'c') tell(k, v) }
 
 /* ---- making things on the page ---- */

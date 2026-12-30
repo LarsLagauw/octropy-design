@@ -1,0 +1,341 @@
+/// Some computers that know each other, and the post between them.
+namespace design.app
+
+/// The system of a test: nothing is watched and no time passes by itself.
+priv layer Quiet: design.host.Host needs { design.host.Host } {
+    fn watch(fd: i32, write: bool) {}
+    fn unwatch(fd: i32, write: bool) {}
+    fn after(ms: u64, tag: u64) {}
+    fn later(ctx: u64) {}
+    ..
+}
+
+struct Room {
+    dir: str
+    names: Vec<str>
+    apps: Vec<App>
+    /// Under way: from whom, and the letter.
+    mail: Vec<(str, Letter)>
+    said: Vec<(str, std.json.Value)>
+}
+
+fn Room.new(of: str, names: Vec<str>) -> Room needs { Sys, design.host.Host } {
+    let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "design-$of-${random()}")
+    let apps: Vec<App> = []
+    for n in names {
+        let home = std.path.join(dir, n)
+        let app = App.in_folders(home, std.path.join(home, ".own"), .None, .None, .None)
+        app.testing = true
+        apps.push(move app)
+    }
+    Room { dir: dir, names: names.clone(), apps: apps, mail: [], said: [] }
+}
+
+fn Room.of(r: Room, who: str) -> u64 {
+    for i in 0..r.names.len() { if r.names[i] == who { return i } }
+    r.names.len()
+}
+
+/// Takes what somebody posted and said.
+fn Room.collect(mut r: Room, i: u64) needs { Sys, design.host.Host } {
+    r.apps[i].settle()
+    for l in r.apps[i].mail { r.mail.push((r.names[i].clone(), l.clone())) }
+    r.apps[i].mail = []
+    for s in r.apps[i].said { r.said.push((r.names[i].clone(), parsed(s))) }
+    r.apps[i].said = []
+}
+
+fn Room.heard(mut r: Room, who: str, move event: NetEvent) needs { Sys, design.host.Host } {
+    let i = r.of(who)
+    r.apps[i].heard(move event)
+    r.collect(i)
+}
+
+/// Who is there now, as this one sees it.
+fn Room.see(mut r: Room, who: str, online: Vec<str>) needs { Sys, design.host.Host } {
+    let friends: Vec<Friend> = []
+    for f in online { friends.push(Friend { id: f.clone(), name: f.clone(), online: true, asked: false }) }
+    r.heard(who, .Changed { state: State { octropy: "ready", me: .None, friends: friends, asks: [], problem: .None } })
+}
+
+/// Brings the post until there is no more; so many letters it took.
+fn Room.post(mut r: Room) -> u64 needs { Sys, design.host.Host } {
+    let n: u64 = 0
+    while !r.mail.is_empty() {
+        let first = r.mail.remove(0) catch { std.NotFound { .. } => return n }
+        n += 1
+        // It goes round and round.
+        assert n < 500
+        let from = first.0.clone()
+        let letter_ = first.1.clone()
+        let event: NetEvent = if letter_.blip { .Blip { from: from, bytes: letter_.bytes.clone() } } else { .Came { from: from, bytes: letter_.bytes.clone() } }
+        r.heard(letter_.to, move event)
+    }
+    n
+}
+
+fn Room.ask(mut r: Room, who: str, what: str, ask: std.json.Value) -> std.json.Value needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let i = r.of(who)
+    let answer = try r.apps[i].act(what, std.bytes.of_str(ask.encode()), "")
+    r.collect(i)
+    match answer {
+        .Ok(v) => v.clone()
+        .Err(e) => fail e
+    }
+}
+
+/// Opens a canvas of this one, which is made when it is not there yet.
+fn Room.file(mut r: Room, who: str, name: str) -> u64 needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let i = r.of(who)
+    let path = std.path.join(r.apps[i].home, name)
+    make_folder(folder_of(path))?
+    if !there(path) {
+        let new = design.canvas.Canvas.open(path)?
+        new.close()
+    }
+    whole(r.ask(who, "open", object([("path", text(path))]))?, "c") ?? fail design.canvas.failed("not opened")
+}
+
+fn Room.canvas(mut r: Room, who: str, c: u64) -> (u64, u64) fails { design.canvas.Failed } {
+    let i = r.of(who)
+    (i, r.apps[i].at(c)?)
+}
+
+/// The frames of the first page, as HTML.
+fn Room.html(mut r: Room, who: str, c: u64) -> Vec<str> fails { design.canvas.Failed } {
+    let (i, at_) = r.canvas(who, c)?
+    let pages = r.apps[i].canvases[at_].canvas.all(.None, "page")
+    let out: Vec<str> = []
+    for f in r.apps[i].canvases[at_].canvas.all(.Some(pages[0]), "frame") { out.push(r.apps[i].canvases[at_].canvas.html(f, false)) }
+    out
+}
+
+fn Room.pages(mut r: Room, who: str, c: u64) -> std.json.Value fails { design.canvas.Failed } {
+    let (i, at_) = r.canvas(who, c)?
+    at(r.apps[i].canvases[at_].canvas.outline(), "pages")
+}
+
+fn Room.done(mut r: Room) needs { Sys } {
+    clear(r.dir)
+}
+
+priv fn step(of: str) -> std.json.Value { parsed(of) }
+
+priv fn made(answer: std.json.Value) -> str {
+    let all = things(answer, "made")
+    if all.len() > 0 { all[0].as_str() ?? "" } else { "" }
+}
+
+priv fn edit_of(c: u64, things_: str) -> std.json.Value {
+    object([("c", count(c)), ("things", parsed(things_))])
+}
+
+priv fn with_friend(c: u64, friend: str, role: str) -> std.json.Value {
+    object([("c", count(c)), ("friend", text(friend)), ("role", if role.len() == 0 { .Null } else { text(role) })])
+}
+
+priv fn same(mut r: Room, ids: (u64, u64, u64), frames: u64) needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let first = r.html("anna", ids.0)?
+    assert first.len() == frames
+    assert r.html("ben", ids.1)? == first
+    assert r.html("carl", ids.2)? == first
+    let all: [(str, u64); 3] = [("anna", ids.0), ("ben", ids.1), ("carl", ids.2)]
+    for n in 0..3 {
+        let (i, at_) = r.canvas(all[n].0, all[n].1)?
+        assert r.apps[i].canvases[at_].canvas.missing().is_empty()
+    }
+}
+
+/// Anna shares with Ben, Ben with Carl. All three change things, also while they are apart; in the end all have everything.
+priv fn three() needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let room = Room.new("three", ["anna", "ben", "carl"])
+    room.see("anna", ["ben"])
+    room.see("ben", ["anna", "carl"])
+    room.see("carl", ["ben"])
+    let a = room.file("anna", "Plan.design")?
+    let plan = std.path.join(room.apps[0].home, "Plan.design")
+    let opened = room.ask("anna", "open", object([("path", text(plan))]))?
+    let page = word(things(at(opened, "outline"), "pages")[0], "id")
+    let picture = room.apps[0].act("asset/$a", Vec.filled<u8>(5000, 9), "image/png")?
+    let src = picture.as_str() ?? ""
+    let new_frame = list([text("frame"), text(page), object([("name", text("One"))]), text("<body><p>one</p><img src=\"$src\"></body>")])
+    let f = made(room.ask("anna", "edit", object([("c", count(a)), ("things", list([new_frame]))]))?)
+    let _ = room.ask("anna", "share", with_friend(a, "ben", "edit"))?
+    let _ = room.post()
+    let offered = room.ask("ben", "shares", parsed("{}"))?
+    let id = word(things(offered, "offers")[0], "id")
+    assert word(things(offered, "offers")[0], "name") == "Plan" && things(offered, "canvases").len() == 0
+    let _ = room.ask("ben", "accept", object([("id", text(id))]))?
+    let _ = room.post()
+    let b = room.file("ben", "Plan.design")?
+    let _ = room.ask("ben", "share", with_friend(b, "carl", "edit"))?
+    let _ = room.post()
+    let _ = room.ask("carl", "accept", object([("id", text(id))]))?
+    let _ = room.post()
+    let c = room.file("carl", "Plan.design")?
+    same(mut room, (a, b, c), 1)?
+    // Live: what Carl does comes to Anna through Ben, and nothing goes round.
+    let _ = room.ask("carl", "edit", edit_of(c, "[[\"set\",\"$f\",{\"name\":\"By Carl\"}],[\"add\",\"$f#body\",null,\"<b>carl</b>\"]]"))?
+    assert room.post() <= 3
+    same(mut room, (a, b, c), 1)?
+    let told = false
+    for said in room.said {
+        if said.0 != "anna" { continue }
+        let pages = things(at(at(said.1, "changed"), "outline"), "pages")
+        if pages.len() > 0 && things(pages[0], "frames").len() > 0 && word(things(pages[0], "frames")[0], "name") == "By Carl" { told = true }
+    }
+    assert told
+    // Undo takes back only one's own.
+    let _ = room.ask("carl", "undo", object([("c", count(c))]))?
+    let _ = room.ask("anna", "undo", object([("c", count(a))]))?
+    let _ = room.ask("anna", "redo", object([("c", count(a))]))?
+    let _ = room.post()
+    same(mut room, (a, b, c), 1)?
+    // Apart: Anna throws the frame away, Ben works in it and Carl makes another. Together again nothing is lost.
+    room.see("anna", [])
+    room.see("ben", [])
+    room.see("carl", [])
+    let _ = room.ask("anna", "edit", edit_of(a, "[[\"bin\",\"$f\"]]"))?
+    let _ = room.ask("ben", "edit", edit_of(b, "[[\"add\",\"$f#body\",null,\"<i>ben</i>\"]]"))?
+    let _ = room.ask("carl", "edit", edit_of(c, "[[\"frame\",\"$page\",{\"name\":\"Two\"},\"<body>two</body>\"]]"))?
+    // Carl has it closed meanwhile.
+    let _ = room.ask("carl", "close", object([("c", count(c))]))?
+    assert room.post() == 0
+    room.see("carl", ["ben"])
+    room.see("ben", ["carl"])
+    let _ = room.post()
+    room.see("ben", ["anna", "carl"])
+    room.see("anna", ["ben"])
+    let _ = room.post()
+    let c2 = room.file("carl", "Plan.design")?
+    let of_anna = room.html("anna", a)?
+    assert of_anna == room.html("ben", b)?
+    assert of_anna == room.html("carl", c2)?
+    assert of_anna.len() == 2
+    assert of_anna[0].contains("<i>ben</i>") || of_anna[1].contains("<i>ben</i>")
+    // Pointers go to everybody, also through somebody.
+    assert room.ask("anna", "here", object([("c", count(a)), ("here", parsed("{\"at\":[1,2]}"))]))? == count(1)
+    let _ = room.post()
+    let pointed = false
+    for said in room.said { if said.0 == "carl" && word(at(said.1, "here"), "via") == "anna" { pointed = true } }
+    assert pointed
+    // No longer shared: Ben keeps what he has, and hears nothing more.
+    let _ = room.ask("anna", "share", with_friend(a, "ben", ""))?
+    let _ = room.post()
+    let _ = room.ask("anna", "edit", edit_of(a, "[[\"set\",\"$f\",{\"name\":\"secret\"}]]"))?
+    let _ = room.ask("ben", "edit", edit_of(b, "[[\"set\",\"$f\",{\"name\":\"own way\"}]]"))?
+    assert room.post() <= 1
+    assert room.pages("anna", a)? != room.pages("ben", b)?
+    room.done()
+}
+
+/// Who may only look changes nothing, also not with an app that lies. Who may comment, comments. Strangers get nowhere.
+priv fn may_only() needs { Sys, design.host.Host } fails { design.canvas.Failed } {
+    let room = Room.new("may", ["anna", "ben", "eve"])
+    room.see("anna", ["ben", "eve"])
+    room.see("ben", ["anna"])
+    room.see("eve", ["anna"])
+    let a = room.file("anna", "A.design")?
+    let _ = room.ask("anna", "share", with_friend(a, "ben", "look"))?
+    let _ = room.post()
+    let id = word(things(room.ask("ben", "shares", parsed("{}"))?, "offers")[0], "id")
+    let _ = room.ask("ben", "accept", object([("id", text(id))]))?
+    let _ = room.post()
+    let b = room.file("ben", "A.design")?
+    let (bi, bat) = room.canvas("ben", b)?
+    let pages = room.apps[bi].canvases[bat].canvas.all(.None, "page")
+    let frame = "[\"frame\",\"${pages[0]}\",{\"name\":\"no\"},\"<body></body>\"]"
+    let refused = try room.ask("ben", "edit", edit_of(b, "[$frame]"))
+    assert refused is .Err(_)
+    // Around the lock: it stays in his own copy.
+    let _ = room.apps[bi].canvases[bat].canvas.edit([parsed(frame)], "me")?
+    room.collect(bi)
+    let _ = room.post()
+    assert room.html("anna", a)?.len() == 0
+    // May comment.
+    let _ = room.ask("anna", "share", with_friend(a, "ben", "comment"))?
+    let _ = room.post()
+    let (ai, aat) = room.canvas("anna", a)?
+    let comments = "${room.apps[ai].canvases[aat].canvas.home("comments")?}"
+    room.collect(ai)
+    let _ = room.post()
+    let still = try room.ask("ben", "edit", edit_of(b, "[$frame]"))
+    assert still is .Err(_)
+    let _ = room.ask("ben", "edit", edit_of(b, "[[\"part\",\"$comments\",\"comment\",{\"text\":\"Nice\"}]]"))?
+    let _ = room.post()
+    let (ai2, aat2) = room.canvas("anna", a)?
+    assert word(each(room.apps[ai2].canvases[aat2].canvas.comments())[0], "text") == "Nice"
+    // Eve knows the name of the canvas, and says all kinds of things.
+    let heads: Vec<std.json.Value> = [
+        object([("is", text("want")), ("id", text(id)), ("assets", parsed("[\"x\"]"))]),
+        object([("is", text("hello")), ("canvases", list([object([("id", text(id)), ("name", text("A")), ("role", text("edit")), ("vv", text(""))])]))]),
+        object([("is", text("ask")), ("id", text(id)), ("things", list([parsed(frame)]))]),
+        object([("is", text("asset")), ("id", text(id)), ("kind", text("x"))]),
+        object([("is", text("changes")), ("id", text(id))]),
+        count(7),
+    ]
+    let three_bytes: Vec<u8> = [1, 2, 3]
+    for head in heads {
+        let pairs = members(head)
+        let as_letter = if pairs.is_empty() { plain_letter(head, three_bytes) } else { letter(pairs, three_bytes) }
+        room.heard("anna", .Came { from: "eve", bytes: as_letter })
+    }
+    let nonsense: Vec<Vec<u8>> = [[], Vec.filled<u8>(9, 255), [9, 0, 0, 0, 1]]
+    for bytes in nonsense { room.heard("anna", .Came { from: "ben", bytes: bytes.clone() }) }
+    for m in room.mail { assert m.1.to != "eve" }
+    assert room.html("anna", a)?.len() == 0
+    let shares = room.ask("anna", "shares", parsed("{}"))?
+    assert word(things(shares, "offers")[0], "from") == "eve"
+    // Somebody with 0.2.0 is told, once.
+    let no_bytes: Vec<u8> = []
+    let old = plain_letter(object([("is", text("hello")), ("canvases", parsed("[]"))]), no_bytes)
+    room.mail = []
+    room.heard("anna", .Came { from: "ben", bytes: old.clone() })
+    room.heard("anna", .Came { from: "ben", bytes: old })
+    assert room.mail.len() == 1 && room.mail[0].1.to == "ben"
+    room.done()
+}
+
+/// A letter whose head is not what a head should be.
+priv fn plain_letter(head: std.json.Value, body: [u8]) -> Vec<u8> {
+    let heading = head.encode()
+    let out: Vec<u8> = []
+    out.push_u32_le(heading.len().to_u32())
+    out.append_copy(std.bytes.of_str(heading))
+    out.append_copy(body.to_vec())
+    out
+}
+
+test "three people, one canvas" {
+    provide { std.sys.Host, Own } {
+        let queue = design.host.open_queue()
+        provide { design.host.MacSystem } {
+            provide { design.host.Mac(queue) } {
+                provide { Quiet } {
+                    let ran = try three()
+                    if ran is .Err(e) {
+                        std.sys.Stdio.eprintln(e.why)
+                        assert false
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "only what they may" {
+    provide { std.sys.Host, Own } {
+        let queue = design.host.open_queue()
+        provide { design.host.MacSystem } {
+            provide { design.host.Mac(queue) } {
+                provide { Quiet } {
+                    let ran = try may_only()
+                    if ran is .Err(e) {
+                        std.sys.Stdio.eprintln(e.why)
+                        assert false
+                    }
+                }
+            }
+        }
+    }
+}

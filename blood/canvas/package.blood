@@ -1,0 +1,4 @@
+/// A canvas, its tree and its file.
+Package {
+    name: "design.canvas"
+}

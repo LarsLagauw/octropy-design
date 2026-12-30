@@ -1,0 +1,29 @@
+/// Our own pages and files, which `own.c` carries.
+namespace design.app
+
+pub extern service Own {
+    fn own_file(name: std.ffi.CStr, mut out: [u8]) -> i64 = "design_own"
+}
+
+priv fn own(name: str) -> Option<Vec<u8>> needs { Own } {
+    provide { std.mem.Arena } {
+        own_in(name)
+    }
+}
+
+priv fn own_in(name: str) -> Option<Vec<u8>> needs { Own, std.mem.Arena } {
+    let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => c"" }
+    let none: Vec<u8> = []
+    let size = Own.own_file(c, mut none.items.slice_mut(0, 0))
+    if size < 0 { return .None }
+    let out: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let _ = Own.own_file(c, mut out.items.slice_mut(0, size.to_u64()))
+    .Some(out)
+}
+
+priv fn own_text(name: str) -> str needs { Own } {
+    match own(name) {
+        .Some(b) => std.text.from_utf8_lossy(b)
+        .None => ""
+    }
+}

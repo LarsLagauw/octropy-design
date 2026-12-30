@@ -1,10 +1,14 @@
 #!/bin/bash
-# Makes target/apps/Octropy Design.app and a disk image of it. OCTROPY=<folder with Octropy.app and version.json> brings that along. SIGN="Developer ID Application: …" signs it for other computers.
+# Makes target/apps/Octropy Design.app and a disk image of it. Needs Blood 0.0.28 (`blood` on the PATH). OCTROPY=<folder with Octropy.app and
+# version.json> brings that along. SIGN="Developer ID Application: …" signs it for other computers. OUT=<folder> puts it elsewhere.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-cargo build --release
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-mkdir -p target/apps; work=$(mktemp -d target/apps/work.XXXXXX)
+mkdir -p target/release
+# 14.5 is the oldest macOS it runs on, as in Info.plist.
+(cd blood && MACOSX_DEPLOYMENT_TARGET=14.5 blood build app --release -o ../target/release/design)
+version=$(sed -n 's/.*version: *"\([^"]*\)".*/\1/p' blood/app/package.blood | head -1)
+out=${OUT:-target/apps}
+mkdir -p "$out"; work=$(mktemp -d "$out/work.XXXXXX")
 app="$work/Octropy Design.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/icon.iconset"
 sed "s/VERSION/$version/" apps/Info.plist > "$app/Contents/Info.plist"
@@ -18,7 +22,7 @@ done
 iconutil -c icns "$work/icon.iconset" -o "$app/Contents/Resources/icon.icns"
 if [ -n "${SIGN:-}" ]; then codesign --force --options runtime --timestamp --sign "$SIGN" "$app"; else codesign --force --sign - "$app"; fi
 mkdir "$work/image"; cp -R "$app" "$work/image/"; ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -ov -volname "Octropy Design" -srcfolder "$work/image" -format UDZO target/apps/Octropy-Design-macos-arm64.dmg
-rm -rf "target/apps/Octropy Design.app"; mv "$app" target/apps/
+hdiutil create -quiet -ov -volname "Octropy Design" -srcfolder "$work/image" -format UDZO "$out/Octropy-Design-macos-arm64.dmg"
+rm -rf "${out:?}/Octropy Design.app"; mv "$app" "$out/"
 rm -rf "${work:?}"
-du -sh target/apps/Octropy*
+du -sh "$out"/Octropy*

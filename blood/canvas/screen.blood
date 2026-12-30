@@ -1,0 +1,294 @@
+/// What the screen has to do after a change: for each frame a few small pieces, and the outline when pages or
+/// frames themselves changed.
+namespace design.canvas
+
+/// What changed, in names of parts.
+struct Diff {
+    /// Parts with the keys that say something else now.
+    keys: Map<Id, Set<str>>
+    /// Parts in which others came, went or moved.
+    kids: Set<Id>
+    fresh: Set<Id>
+    moved: Set<Id>
+    /// Something at the top came, went or moved: a page.
+    top: bool
+}
+
+fn touch(mut keys: Map<Id, Set<str>>, id: Id, key: str) -> bool {
+    if !keys.contains(id) { keys.insert(id, Set.new()) }
+    let at = keys.index_of_opt(id) ?? 0
+    let fresh = false
+    keys.with_value_mut(at) { set => fresh = set.insert(key.clone()) }
+    fresh
+}
+
+fn kids_changed(mut d: Diff, place: Place) {
+    match place {
+        .In(id) => { let _ = d.kids.insert(id) },
+        _ => d.top = true,
+    }
+}
+
+/// Compares what was with what is, and starts afresh.
+fn Canvas.differences(mut c: Canvas) -> Diff {
+    let saw = std.mem.replace(mut c.doc.state.saw, Saw.new())
+    let d = Diff { keys: Map.new(), kids: Set.new(), fresh: Set.new(), moved: Set.new(), top: c.top_again }
+    c.top_again = false
+    let s = c.doc.state
+    for id in saw.places.keys_view() {
+        let before: Option<view Option<Spot>> = saw.places.get_view(id)
+        let .Some(spot) = before else { continue }
+        let found = s.find(id)
+        let here = found is .Some(i) && !s.within(i, GONE)
+        let was = spot is .Some(x) && x.place != Place.Gone
+        if spot is .Some(old) && was && here {
+            if found is .Some(i) {
+                let now = s.place(i)
+                if now != old.place || compare(s.parts[i].pos, old.pos) != Ordering.Equal {
+                    kids_changed(mut d, now)
+                    kids_changed(mut d, old.place)
+                    let _ = d.moved.insert(id)
+                }
+            }
+        } else if was {
+            if spot is .Some(old) { kids_changed(mut d, old.place) }
+        } else if here {
+            if found is .Some(i) {
+                let _ = d.fresh.insert(id)
+                kids_changed(mut d, s.place(i))
+            }
+        }
+    }
+    for id in saw.values.keys_view() {
+        let found = s.find(id)
+        let .Some(i) = found else { continue }
+        if s.within(i, GONE) { continue }
+        let got: Option<view Map<str, str>> = saw.values.get_view(id)
+        let .Some(before) = got else { continue }
+        for key in before.keys_view() {
+            let old: Option<str> = before.get_cloned(key)
+            if s.value_shown(i, key) != (old ?? "") { let _ = touch(mut d.keys, id, key) }
+        }
+    }
+    d
+}
+
+/// The kind of part, or nothing when it is not there.
+fn State.kind_now(s: State, id: Id) -> str {
+    let found = s.find(id)
+    let .Some(i) = found else { return "" }
+    if s.within(i, GONE) { "" } else { s.kind(id) }
+}
+
+/// Whether the part or one above it came with this change.
+fn State.new_to(s: State, id: Id, fresh: Set<Id>) -> bool {
+    let at = id
+    loop {
+        if fresh.contains(at) { return true }
+        let up: Option<Place> = s.parent(at)
+        let .Some(p) = up else { return false }
+        match p {
+            .In(holder) => at = holder,
+            _ => return false,
+        }
+    }
+}
+
+fn html_of(mut s: State, id: Id) -> std.json.Value {
+    text(s.outer(id, true))
+}
+
+fn add_to(mut frames: Map<Id, Vec<std.json.Value>>, frame: Id, move piece: std.json.Value) {
+    if !frames.contains(frame) { frames.insert(frame, []) }
+    let at = frames.index_of_opt(frame) ?? 0
+    frames.with_value_mut(at) { list => list.push(piece.clone()) }
+}
+
+fn one_piece(id: Id, key: str, move value: std.json.Value) -> std.json.Value {
+    let o = Object.new()
+    o.set("id", text("$id"))
+    o.set(key, value)
+    o.value()
+}
+
+/// What changed since the last time, as the screen needs it.
+pub fn Canvas.changed(mut c: Canvas) -> std.json.Value {
+    let d = c.differences()
+    let outline = d.top
+    let dressed = false
+    let said = false
+    let frames: Map<Id, Vec<std.json.Value>> = Map.new()
+    let reload: Set<Id> = Set.new()
+    if c.doc.rebuilt {
+        c.doc.rebuilt = false
+        outline = true
+        dressed = true
+        said = true
+        for f in c.all(.None, "frame") { let _ = reload.insert(f) }
+    }
+    // A part of a component changed: so did all its copies, and the copies of what those stand in.
+    let mains: Set<Id> = Set.new()
+    let next: Vec<Id> = []
+    for id in d.keys.keys_view() {
+        let main: Option<Id> = c.main_of(id)
+        if main is .Some(m) && mains.insert(m) { next.push(m) }
+    }
+    for id in d.kids.items_view() {
+        let main: Option<Id> = c.main_of(id)
+        if main is .Some(m) && mains.insert(m) { next.push(m) }
+    }
+    if next.len() > 0 {
+        let uses: Vec<(Id, str)> = []
+        for n in c.doc.state.all_parts() {
+            if !c.doc.state.says(n, "k", "#use") { continue }
+            let of: Option<str> = c.doc.state.get(n, "of")
+            if of is .Some(m) { uses.push((n, m.clone())) }
+        }
+        loop {
+            let got = try next.pop()
+            let .Ok(one) = got else { break }
+            let name = "$one"
+            for u in uses {
+                if u.1 == name && touch(mut d.keys, u.0, "of") {
+                    let main: Option<Id> = c.main_of(u.0)
+                    if main is .Some(m) && mains.insert(m) { next.push(m) }
+                }
+            }
+        }
+    }
+    for id in d.keys.keys() {
+        let s = c.doc.state
+        let kind = s.kind_now(id)
+        match kind {
+            "page" | "frame" => outline = true,
+            "token" | "theme" | "font" => dressed = true,
+            "comment" | "answer" => said = true,
+            _ => {
+                let found: Option<Id> = s.frame_of(id)
+                let .Some(frame) = found else { continue }
+                if s.new_to(id, d.fresh) { continue }
+                let got: Option<view Set<str>> = d.keys.get_view(id)
+                let .Some(keys) = got else { continue }
+                if keys.contains("k") || s.above_kind(id, "script") is .Some(_) {
+                    let _ = reload.insert(frame)
+                    continue
+                }
+                let style: Option<Id> = s.above_kind(id, "style")
+                if style is .Some(sheet) {
+                    add_to(mut frames, frame, one_piece(sheet, "css", text(s.css(sheet))))
+                } else if kind == "#use" {
+                    add_to(mut frames, frame, one_piece(id, "html", text(s.outer(id, true))))
+                } else if keys.contains("t") {
+                    let up: Option<Place> = s.parent(id)
+                    if up is .Some(p) && p is .In(holder) { let _ = d.kids.insert(holder) }
+                } else {
+                    let looked = s.looked(id, See.plain(false, false))
+                    let one = Object.new()
+                    one.set("id", text("$id"))
+                    let styled = false
+                    let named = Object.new()
+                    for key in keys.items_view() {
+                        if key.starts_with("$$") { styled = true }
+                        if key.starts_with("@") {
+                            let name = key[1..].clone()
+                            let value: std.json.Value = .Null
+                            for a in looked.attrs {
+                                if a.0 == name { value = .Str(a.1.clone()) }
+                            }
+                            named.set(name, value)
+                        }
+                    }
+                    if styled { one.set("style", text(looked.css)) }
+                    if !named.is_empty() { one.set("attrs", named.value()) }
+                    add_to(mut frames, frame, one.value())
+                }
+            },
+        }
+    }
+    for id in d.kids.items_view() {
+        let s = c.doc.state
+        let kind = s.kind_now(id)
+        match kind {
+            "page" => outline = true,
+            "bin" | "" => (),
+            "tokens" | "themes" | "fonts" => dressed = true,
+            "comments" | "comment" => said = true,
+            "frame" => { let _ = reload.insert(id) },
+            _ => {
+                let found: Option<Id> = s.frame_of(id)
+                let .Some(frame) = found else { continue }
+                if s.new_to(id, d.fresh) { continue }
+                let kids = s.children(id)
+                let script = kind == "script"
+                for k in kids {
+                    if (d.fresh.contains(k) || d.moved.contains(k)) && s.holds(k, "script") { script = true }
+                }
+                let style: Option<Id> = s.above_kind(id, "style")
+                let copy: Option<Id> = s.above_kind(id, "#use")
+                if script {
+                    let _ = reload.insert(frame)
+                } else if style is .Some(sheet) {
+                    add_to(mut frames, frame, one_piece(sheet, "css", text(s.css(sheet))))
+                } else if copy is .Some(x) {
+                    add_to(mut frames, frame, one_piece(x, "html", text(s.outer(x, true))))
+                } else {
+                    let now: Vec<std.json.Value> = []
+                    for k in kids {
+                        let one = Object.new()
+                        if s.says(k, "k", "#text") {
+                            one.set("text", maybe(s.get(k, "t")))
+                        } else {
+                            one.set("id", text("$k"))
+                            if d.fresh.contains(k) || d.moved.contains(k) { one.set("html", text(s.outer(k, true))) }
+                        }
+                        now.push(one.value())
+                    }
+                    add_to(mut frames, frame, one_piece(id, "kids", list(now)))
+                }
+            },
+        }
+    }
+    let out = Object.new()
+    out.set("undo", flag(c.history.can_undo()))
+    out.set("redo", flag(c.history.can_redo()))
+    let gone: Vec<Id> = []
+    for f in reload.items_view() { gone.push(f) }
+    for f in frames.keys_view() {
+        if !reload.contains(f) { gone.push(f) }
+    }
+    for f in gone {
+        let was: Option<bool> = c.scripted.remove(f)
+        if was is .Some(x) && x != c.doc.state.holds(f, "script") { outline = true }
+    }
+    let shown = Object.new()
+    for f in frames.keys_view() {
+        if reload.contains(f) { continue }
+        let got: Option<view Vec<std.json.Value>> = frames.get_view(f)
+        if got is .Some(pieces) {
+            let copy: Vec<std.json.Value> = []
+            for p in pieces { copy.push(p.clone()) }
+            shown.set("$f", list(copy))
+        }
+    }
+    out.set("frames", shown.value())
+    out.set("reload", list([text("$f") for f in reload.items_view()]))
+    if dressed { out.set("dress", text(c.dress())) }
+    if said { out.set("comments", c.comments()) }
+    if outline { out.set("outline", c.outline()) }
+    out.value()
+}
+
+/// The component a part belongs to.
+fn Canvas.main_of(c: Canvas, id: Id) -> Option<Id> {
+    let s = c.doc.state
+    let at = id
+    loop {
+        if s.val(at, "@data-o-component") is .Some(_) { return .Some(at) }
+        let up: Option<Place> = s.parent(at)
+        let .Some(p) = up else { return .None }
+        match p {
+            .In(holder) => at = holder,
+            _ => return .None,
+        }
+    }
+}

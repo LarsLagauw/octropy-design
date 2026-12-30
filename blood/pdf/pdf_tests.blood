@@ -1,0 +1,445 @@
+namespace design.pdf
+
+/// A PDF of these objects (numbered from 1); the first is the catalog.
+priv fn document(objects: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    say(mut out, "%PDF-1.7\n")
+    let at: Vec<u64> = []
+    for i in 0..objects.len() {
+        at.push(out.len())
+        say(mut out, "${i + 1} 0 obj\n")
+        for b in 0..objects[i].len() { out.push(objects[i][b]) }
+        say(mut out, "\nendobj\n")
+    }
+    let table = out.len()
+    say(mut out, "xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for a in at {
+        let digits = "$a"
+        for _ in digits.len()..10 { out.push('0') }
+        say(mut out, digits)
+        say(mut out, " 00000 n \n")
+    }
+    say(mut out, "trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$table\n%%EOF\n")
+    out
+}
+
+priv fn say(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+priv fn object(text: str) -> Vec<u8> {
+    std.bytes.of_str(text).clone()
+}
+
+priv fn stream(dict: str, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    say(mut out, "<< $dict /Length ${data.len()} >>\nstream\n")
+    for i in 0..data.len() { out.push(data[i]) }
+    say(mut out, "\nendstream")
+    out
+}
+
+priv fn text_stream(dict: str, content: str) -> Vec<u8> {
+    stream(dict, std.bytes.of_str(content).view_of())
+}
+
+/// A catalog, a page tree and one page with this content and these resources; further objects from 5.
+priv fn one_page(content: str, resources: str, more: Vec<Vec<u8>>) -> Vec<u8> {
+    let objects: Vec<Vec<u8>> = [
+        object("<< /Type /Catalog /Pages 2 0 R >>"),
+        object("<< /Type /Pages /Count 1 /MediaBox [0 0 612 792] /Kids [3 0 R] >>"),
+        object("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << $resources >> >>"),
+        text_stream("", content),
+    ]
+    for o in more { objects.push(o.clone()) }
+    document(objects)
+}
+
+/// The first page of what `read` makes of it, and how many were left out.
+priv fn first_page(bytes: [u8], most: u64) -> (std.json.Value, std.json.Value) {
+    let got = try read(bytes, most)
+    let all: std.json.Value = .Null
+    if got is .Ok(v) { all = v.clone() }
+    if got is .Err(e) {
+        assert e.why == ""
+    }
+    let page: std.json.Value = .Null
+    if all.get_view("pages") is .Some(list) && list.at_view(0) is .Some(p) { page = p.to_owned() }
+    let more: std.json.Value = .Null
+    if all.get_view("more") is .Some(m) { more = m.to_owned() }
+    (page, more)
+}
+
+priv fn field(page: std.json.Value, key: str) -> str {
+    let found = page.get_view(key)
+    let .Some(v) = found else { return "" }
+    match v {
+        .Str(s) => s.clone(),
+        _ => v.encode(),
+    }
+}
+
+/// What stands between `before` and `after`.
+priv fn between_of(text: str, before: str, after: str) -> str {
+    let from = text.find(before) catch { NotFound {} => return "" }
+    let start = from + before.len()
+    let to = text.find_from(after, start) catch { NotFound {} => return "" }
+    text[start..to].clone()
+}
+
+priv fn decoded(text: str) -> Vec<u8> {
+    let got = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => return [] }
+    got.clone()
+}
+
+/// The pixels of one of our PNGs (each line as the difference with the one above).
+priv fn pixels(png_bytes: Vec<u8>) -> (u64, u64, Vec<u8>) {
+    let w = be(png_bytes.view_of(), 16, 4)
+    let h = be(png_bytes.view_of(), 20, 4)
+    let size = be(png_bytes.view_of(), 33, 4)
+    let channels: u64 = match png_bytes[25] {
+        0 => 1,
+        2 => 3,
+        _ => 4,
+    }
+    let got = std.compress.deflate.inflate_zlib(png_bytes[41..41 + size], std.compress.deflate.Options { max_out: 10_000_000 }) catch { _ => return (0, 0, []) }
+    let row = w * channels
+    let out: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..row {
+            let v = got[y * (row + 1) + 1 + x]
+            let above: u8 = if y > 0 { out[(y - 1) * row + x] } else { 0 }
+            out.push(add8(v, above))
+        }
+    }
+    (w, h, out)
+}
+
+test "words and a drawing come in as text, SVG and a font of those letters" {
+    let pdf = one_page("BT /F 24 Tf 72 700 Td (Hello fine world) Tj ET 1 0 0 rg 72 500 100 50 re f", "/Font << /F 5 0 R >>", [object("<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>")])
+    let (page, more) = first_page(pdf.view_of(), 50)
+    assert field(page, "w") == "816" && field(page, "h") == "1056"
+    assert more.encode() == "0"
+    let html = field(page, "html")
+    assert html.contains(">Hello fine world</div>")
+    assert html.contains("left:96.00px") && html.contains("font-size:32.00px") && html.contains("top:97.07px")
+    let svg = field(page, "svg")
+    assert svg.contains("<path d=\"M72,292 L172,292 L172,242 L72,242 Z\" fill=\"#ff0000\"/>")
+    let css = field(page, "css")
+    assert css.contains("font-family:\"Text 0\"")
+    let font = Sfnt.parse(decoded(between_of(css, "base64,", ")}")))
+    assert font is .Some(_)
+    if font is .Some(f) {
+        // H e l o space f i n w r d, and the empty first one.
+        assert f.count == 12
+        assert f.glyph(f.char_glyph(3, 1, 72)).len() > 4
+    }
+}
+
+test "pictures keep their pixels, masks and fax packing" {
+    let fax_bytes = decoded("8gXMMIPBFOkUO+bi6LpUlwYdp28EFfs4L0CLpdMIPugi60LiIiN1p+tfWvpelS9On6dPdOnunX0QVQ0Q1QchljaIZyqQimOXBajABABA")
+    let pdf = one_page("q 2 0 0 2 10 10 cm /A Do Q q 64 0 0 48 100 100 cm /B Do Q 0 0 1 rg q 8 0 0 1 200 200 cm /C Do Q", "/XObject << /A 5 0 R /B 6 0 R /C 7 0 R >>", [
+        stream("/Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8", [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]),
+        stream("/Subtype /Image /Width 64 /Height 48 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns 64 >>", fax_bytes.view_of()),
+        stream("/Subtype /Image /Width 8 /Height 1 /ImageMask true", [0x0Fu8]),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    let svg = field(page, "svg")
+    let parts = svg.split("data:image/png;base64,")
+    assert parts.len() == 4
+    let a = pixels(decoded(between_of("^${parts[1]}", "^", "\"")))
+    assert a.0 == 2 && a.1 == 2
+    assert a.2[0] == 255 && a.2[1] == 0 && a.2[4] == 255 && a.2[9] == 9
+    let b = pixels(decoded(between_of("^${parts[2]}", "^", "\"")))
+    assert b.0 == 64 && b.1 == 48
+    let black: u64 = 0
+    for v in b.2 {
+        if v == 0 { black += 1 }
+    }
+    assert black == 1406
+    // A stencil paints the fill colour where its bits are 0.
+    let c = pixels(decoded(between_of("^${parts[3]}", "^", "\"")))
+    assert c.2.len() == 32 && c.2[2] == 255 && c.2[3] == 255 && c.2[31] == 0
+}
+
+test "a glyph with content of its own is drawn" {
+    let pdf = one_page("BT /F 100 Tf 100 100 Td (a) Tj ET", "/Font << /F 5 0 R >>", [
+        object("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 10 10] /FontMatrix [0.1 0 0 0.1 0 0] /CharProcs << /box 6 0 R >> /Encoding << /Differences [97 /box] >> /FirstChar 97 /LastChar 97 /Widths [10] /Resources << >> >>"),
+        text_stream("", "10 0 d0 0 g 0 0 5 5 re f"),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    assert field(page, "html") == ""
+    assert field(page, "svg").contains("M100,692 L150,692 L150,642 L100,642 Z")
+}
+
+test "many pages: the first ones, and how many are left" {
+    let objects: Vec<Vec<u8>> = [
+        object("<< /Type /Catalog /Pages 2 0 R >>"),
+        object("<< /Type /Pages /Count 3 /MediaBox [0 0 100 100] /Kids [3 0 R 4 0 R 5 0 R] >>"),
+    ]
+    for _ in 0..3 { objects.push(object("<< /Type /Page /Parent 2 0 R >>")) }
+    let pdf = document(objects)
+    let (page, more) = first_page(pdf.view_of(), 2)
+    assert field(page, "w") == "133"
+    assert more.encode() == "1"
+}
+
+priv fn refused(bytes: [u8]) -> str {
+    let got = try read(bytes, 50)
+    match got {
+        .Ok(_) => "",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+test "what cannot be read is said plainly" {
+    let why = "This PDF cannot be read. It may be damaged, or need a password."
+    assert refused(std.bytes.of_str("no pdf").view_of()) == why
+    assert refused([]) == why
+    assert refused(std.bytes.of_str("%PDF-1.7\n").view_of()) == why
+    let none = document([object("<< /Type /Catalog /Pages 2 0 R >>"), object("<< /Type /Pages /Count 0 /Kids [] >>")])
+    assert refused(none.view_of()) == "There are no pages in it."
+}
+
+test "colours of a profile are turned into the screen's" {
+    // A grey profile with nothing but a curve: gamma 1.8.
+    let icc: Vec<u8> = Vec.filled(128, 0u8)
+    for b in [0u8, 0, 0, 1, 'k', 'T', 'R', 'C', 0, 0, 0, 144, 0, 0, 0, 14, 'c', 'u', 'r', 'v', 0, 0, 0, 0, 0, 0, 0, 1, 1, 205] { icc.push(b) }
+    let pdf = one_page("/G cs 0.5 sc 0 0 10 10 re f", "/ColorSpace << /G [/ICCBased 5 0 R] >>", [stream("/N 1", icc.view_of())])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    assert field(page, "svg").contains("fill=\"#929292\"")
+}
+
+test "a JBIG2 scan: letters from a dictionary, placed, and a box of its own" {
+    let shared = decoded("AAAAAQAAAAAAABwAAAP//f8C/v7+AAAAAgAAAAJSt2mUB0n3//+s")
+    let data = decoded("AAAAADAAAQAAABMAAAAYAAAAEAAAAAAAAAAAAAAAAAAAAgYgAQEAAAAdAAAAGAAAABAAAAAAAAAAAAAAEAAAAAOmff7//6wAAAADJgABAAAAIQAAAAoAAAADAAAABAAAAAoACAP//f8C/v7+BJok3///rA==")
+    let pdf = one_page("q 24 0 0 16 10 10 cm /I Do Q", "/XObject << /I 5 0 R >>", [
+        stream("/Subtype /Image /Width 24 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>", data.view_of()),
+        stream("", shared.view_of()),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    let image = pixels(decoded(between_of(field(page, "svg"), "data:image/png;base64,", "\"")))
+    assert image.0 == 24 && image.1 == 16
+    let ink: u64 = 0
+    for v in image.2 {
+        if v == 0 { ink += 1 }
+    }
+    // 43 dots, the first of them in the second line.
+    assert ink == 43 && image.2[24 + 2] == 0 && image.2[0] == 255
+}
+
+/// The dots of a scan of the given size, added up so that each place counts differently.
+priv fn scan_of(globals: [u8], data: [u8], w: u64, h: u64) -> u64 {
+    let pdf = one_page("q $w 0 0 $h 10 10 cm /I Do Q", "/XObject << /I 5 0 R >>", [
+        stream("/Subtype /Image /Width $w /Height $h /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode /DecodeParms << /JBIG2Globals 6 0 R >>", data),
+        stream("", globals),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    let image = pixels(decoded(between_of(field(page, "svg"), "data:image/png;base64,", "\"")))
+    if image.0 != w || image.1 != h { return 0 }
+    let sum: u64 = 0
+    for i in 0..image.2.len() {
+        if image.2[i] == 0 { sum += i + 1 }
+    }
+    sum % 1000003
+}
+
+test "a JBIG2 scan with Huffman coding, a changed letter, a halftone and a refined region" {
+    // Letters with fax-coded pictures, one of them changed where it stands, and a halftone below.
+    let shared = decoded("AAAAAQAAAAAAACQAAQAAAAQAAAAE58pfwGAwiHhWVhqd+TdG16iG7eKgAgAgAQAAAAADEAAAAAAAEgEEBAAAAAQ2C5mHJApqYAIAIA==")
+    let data = decoded("AAAAADAAAQAAABMAAABAAAAAKAAAAAAAAAAAAAAAAAAAAgYgAQEAAABCAAAAQAAAABAAAAAAAAAAAAAAExVA/////wAAAAYAQAAAAAAAAAAAAAAAAAAAREAQYAh0up16EOgkbbIn//+s6HSQAAAABBYgAwEAAAA8AAAAQAAAABgAAAAAAAAAEAAEAAAAEAAAAAYAAAAAAAAAAAQAAABWdQptWtVSqKuelg/Q99Rzkn1f//+s")
+    assert scan_of(shared.view_of(), data.view_of(), 64, 40) == 374414
+    // A region, and then how it differs from that one.
+    let refined = decoded("AAAAADAAAQAAABMAAAAgAAAAGAAAAAAAAAAAAAAAAAAAASQAAQAAAGAAAAAgAAAAGAAAAAAAAAAAAAAD//3/Av7+/o7R9U1PssAU8UOe9xgN55fK6aUds9Tq6dyHhzpYQFf77c5Lz5Er6dBYNdJ7eDtxkaPLk/SO2p3zXw136oV4GifE8tv//6wAAAACKiABAQAAAFcAAAAgAAAAGAAAAAAAAAAAAAL/////1NW0intXJ89rFqJFNNvYkXUbmebn1KIVEd/lh6gCASNXXSb/DxHRydevhyfd5bxLEDPwa3lXQfMFwGl+zgX//6w=")
+    assert scan_of([], refined.view_of(), 32, 24) == 99284
+}
+
+/// A page with letters of a font that the file does not bring, in one of Adobe's own codings.
+priv fn asian(coding: str, ordering: str, codes: str) -> (str, str) {
+    let pdf = one_page("BT /F 24 Tf 72 700 Td <$codes> Tj ET", "/Font << /F 5 0 R >>", [
+        object("<< /Type /Font /Subtype /Type0 /BaseFont /Mincho /Encoding /$coding /DescendantFonts [6 0 R] >>"),
+        object("<< /Type /Font /Subtype /CIDFontType0 /BaseFont /Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering ($ordering) /Supplement 2 >> /FontDescriptor 7 0 R /DW 1000 >>"),
+        object("<< /Type /FontDescriptor /FontName /Mincho /Flags 4 >>"),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    (field(page, "html"), field(page, "svg"))
+}
+
+test "Asian text in the codings that PDF knows by name" {
+    let (japanese, _) = asian("90ms-RKSJ-H", "Japan1", "93fa967b8cea82608261")
+    assert japanese.contains(">日本語ＡＢ</div>")
+    // Beyond the first 65536 letters.
+    let (rare, _) = asian("UniJIS-UTF16-H", "Japan1", "6f22d842df9f")
+    assert rare.contains(">漢𠮟</div>")
+    let (chinese, _) = asian("GBK-EUC-H", "GB1", "d6d0cec4")
+    assert chinese.contains(">中文</div>")
+    let (korean, _) = asian("KSCms-UHC-H", "Korea1", "c7d1b1dbbec6")
+    assert korean.contains(">한글아</div>")
+}
+
+test "what blends, lines around letters, and gradients that jump" {
+    let step: Vec<u8> = Vec.filled(101, 0u8)
+    for i in 51..101 { step[i] = 255 }
+    let pdf = one_page("/M gs 1 0 0 rg 0 0 50 50 re f 25 25 50 50 re f /N gs BT /F 20 Tf 2 Tr 0 0 1 RG 10 90 Td (A) Tj ET /S sh", "/ExtGState << /M << /BM /Multiply >> /N << /ca 0 >> >> /Font << /F 5 0 R >> /Shading << /S 6 0 R >>", [
+        object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        stream("/ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] /Function 7 0 R", []),
+        // A sampled function of 101 places: black up to the middle, then white.
+        stream("/FunctionType 0 /Domain [0 1] /Range [0 1] /Size [101] /BitsPerSample 8", step.view_of()),
+    ])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    let svg = field(page, "svg")
+    // Each shape blends with what is under it, so each has a group of its own.
+    assert svg.split("mix-blend-mode:multiply").len() > 2
+    assert field(page, "html").contains("color:#0000ff")
+    assert svg.split("<stop ").len() < 8 && svg.contains("offset=\"0.5\" stop-color=\"#000000\"")
+}
+
+test "a JPEG 2000 picture comes out dot for dot" {
+    let data = decoded("/0//UQApAAAAAAAoAAAAGAAAAAAAAAAAAAAAKAAAABgAAAAAAAAAAAABBwEB/1IADAAAAAEAAgICAAH/XAAKQEBISFBISFD/ZAAlAAFDcmVhdGVkIGJ5IE9wZW5KUEVHIHZlcnNpb24gMi41LjT/kAAKAAAAAADcAAH/k9+BkBIoe2/58uhxePSzjDCiIO5Vb5o4OtdX0NfxuEVwwBuuX4kT8LIA7WCi1AC4qvSY/bZf35iE/ATj8BJDeCVPaV2KHONBBqW4cSbRh5cYSzKeUfb4Yxb8LZoXSlBEt4UGO5sit6kyPfeu692tVmaAX+X2gv8A1ifOJ/aJ4vtBP4BgnKj4IE0uFjAj9WLGkp5rjsB6DQGAlFarVlevHlXUsZy/lO5TL3PX1DLbTHfwCJvW8c6Rg7TgdIkV/R+cvx5/I+lNoAHt/qhiN/8//9k=")
+    let pdf = one_page("q 40 0 0 24 10 10 cm /I Do Q", "/XObject << /I 5 0 R >>", [stream("/Subtype /Image /Width 40 /Height 24 /Filter /JPXDecode", data.view_of())])
+    let (page, _) = first_page(pdf.view_of(), 50)
+    let image = pixels(decoded(between_of(field(page, "svg"), "data:image/png;base64,", "\"")))
+    assert image.0 == 40 && image.1 == 24
+    let right: u64 = 0
+    for y in 0..24u64 {
+        for x in 0..40u64 {
+            if image.2[y * 40 + x].to_u64() == (x * 6 + y * 3) % 256 { right += 1 }
+        }
+    }
+    assert right == 960
+    // Damaged ones are left out or come out wrong, never more.
+    let seed: u64 = 2463534242
+    for _ in 0..150 {
+        let bytes = data.clone()
+        for _ in 0..2 {
+            seed = next_random(seed)
+            let at = seed % bytes.len()
+            seed = next_random(seed)
+            bytes[at] = (seed % 256).to_u8()
+        }
+        let damaged = one_page("/I Do", "/XObject << /I 5 0 R >>", [stream("/Subtype /Image /Width 40 /Height 24 /Filter /JPXDecode", bytes.view_of())])
+        let _ = refused(damaged.view_of())
+    }
+}
+
+/// A page that reaches most of the reader.
+priv fn rich() -> Vec<u8> {
+    one_page("q /G gs /P cs /Sh scn 0 0 300 300 re f Q /Sp sh q 1 0 0 1 5 5 cm /X Do Q BT /F 12 Tf 3 Tr (x) Tj 0 Tr /T 12 Tf (ab) Tj ET BI /W 2 /H 2 /CS /G /BPC 8 ID abcd EI q /Tile cs /Ti scn 10 10 50 50 re f Q [3 2] 0 d 2 w 1 1 m 2 9 9 2 8 8 c S W n", "/ExtGState << /G 5 0 R >> /Pattern << /Sh 6 0 R /Ti 9 0 R >> /Shading << /Sp 7 0 R >> /XObject << /X 8 0 R >> /Font << /F 10 0 R /T 11 0 R >> /ColorSpace << /P /Pattern /Tile /Pattern >>", [
+        object("<< /ca 0.5 /CA 0.5 /BM /Multiply /SMask << /S /Luminosity /G 8 0 R >> >>"),
+        object("<< /PatternType 2 /Shading 7 0 R >>"),
+        object("<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 100] /Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0] /C1 [0 0 1] >> >>"),
+        text_stream("/Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << >>", "0.5 g 10 10 80 80 re f"),
+        text_stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >>", "0 0 3 3 re f"),
+        object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"),
+        object("<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /Identity-H /DescendantFonts [12 0 R] /ToUnicode 13 0 R >>"),
+        object("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /A /DW 500 /W [1 [600 700] 5 9 800] >>"),
+        text_stream("", "1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <6162> <6170> <0041> endbfrange"),
+    ])
+}
+
+test "a page with everything comes through" {
+    let (page, _) = first_page(rich().view_of(), 50)
+    let svg = field(page, "svg")
+    for part in ["linearGradient", "<pattern", "<mask", "mix-blend-mode:multiply", "<image", "stroke-dasharray=\"3 2\""] {
+        assert svg.contains(part)
+    }
+    assert field(page, "html").contains(">A</div>")
+}
+
+test "locked files open without a password, broken tables are made again" {
+    let locked = [
+        "JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguNQoKMSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdlcy9Db3VudCAxL01lZGlhQm94WzAgMCAyMDAgMTAwXS9LaWRzWzQgMCBSXT4+CmVuZG9iagoKMyAwIG9iago8PC9GaWx0ZXIvRmxhdGVEZWNvZGUvTGVuZ3RoIDQ3Pj4Kc3RyZWFtCjlk7+/DwY0y8wWKCEepgCvXyXf1SL/L0VPbk5MOcW6df9335wF7DHdQSk9pR65qCmVuZHN0cmVhbQplbmRvYmoKCjQgMCBvYmoKPDwvVHlwZS9QYWdlL1BhcmVudCAyIDAgUi9Db250ZW50cyAzIDAgUi9SZXNvdXJjZXM8PC9Gb250PDwvRiAxIDAgUj4+Pj4+PgplbmRvYmoKCjUgMCBvYmoKPDwvVHlwZS9DYXRhbG9nL1BhZ2VzIDIgMCBSPj4KZW5kb2JqCgp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwNDIgMDAwMDAgbiAKMDAwMDAwMDEwNiAwMDAwMCBuIAowMDAwMDAwMTgwIDAwMDAwIG4gCjAwMDAwMDAyOTUgMDAwMDAgbiAKMDAwMDAwMDM4NSAwMDAwMCBuIAoKdHJhaWxlcgo8PC9TaXplIDYvUm9vdCA1IDAgUi9JRFs8Rjg1OUU5OTAzRDM1M0U4NjI1ODY5REM4OEE2MkM2MUE+PDlGRkZCMjY4ODk1NDREOEE3QzA0OEY2MzRFMzFCNDg4Pl0vRW5jcnlwdDw8L0ZpbHRlci9TdGFuZGFyZC9SIDIvViAxL0xlbmd0aCA0MC9QIC00L0VuY3J5cHRNZXRhZGF0YSB0cnVlL088QzkyNDIyNjg3RkFDRUU2ODZFMzczRjEwQjVDN0QwNDczODA1MzE1MkY3RTJFRTMwRTExQzY5RUM0NDI1NzZBQj4vVTxFNjA0OTIyMTlEM0Q1MkEyMUIyRTExQjZENDU1NjdFMTNCQTdCMTI0NDUwRTlFQ0M4MzhFMTQwNTcyNkVDMkY4Pj4+Pj4Kc3RhcnR4cmVmCjQzMQolJUVPRgo=",
+        "JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguNQoKMSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdlcy9Db3VudCAxL01lZGlhQm94WzAgMCAyMDAgMTAwXS9LaWRzWzQgMCBSXT4+CmVuZG9iagoKMyAwIG9iago8PC9GaWx0ZXIvRmxhdGVEZWNvZGUvTGVuZ3RoIDY0Pj4Kc3RyZWFtCvaVcdacXknfcXAOV3gE02ENd99gJl93uYIHDNfgZrMEeGBLst1np02Z6sKW8MwH8wsXvO09UOvKWlbHzsBoAgEKZW5kc3RyZWFtCmVuZG9iagoKNCAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL0NvbnRlbnRzIDMgMCBSL1Jlc291cmNlczw8L0ZvbnQ8PC9GIDEgMCBSPj4+Pj4+CmVuZG9iagoKNSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDA0MiAwMDAwMCBuIAowMDAwMDAwMTA2IDAwMDAwIG4gCjAwMDAwMDAxODAgMDAwMDAgbiAKMDAwMDAwMDMxMiAwMDAwMCBuIAowMDAwMDAwNDAyIDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgNi9Sb290IDUgMCBSL0lEWzw5MEY3NUZDNDkzRjRGRENFMTk3MEE5MEY1QUQ2RURBQj48RjMwNUU3MTY4Q0VCQUNFRjVCQTdEMzUyOTg5NzFDREM+XS9FbmNyeXB0PDwvRmlsdGVyL1N0YW5kYXJkL1IgNC9WIDQvTGVuZ3RoIDEyOC9QIC00L0VuY3J5cHRNZXRhZGF0YSB0cnVlL1N0bUYvU3RkQ0YvU3RyRi9TdGRDRi9DRjw8L1N0ZENGPDwvQXV0aEV2ZW50L0RvY09wZW4vQ0ZNL0FFU1YyL0xlbmd0aCAxNj4+Pj4vTzw1NjZGQTg3M0VFMzNDNzk3Q0QzQjkwNEZEQURGODE0QUZBMzRERjlBMzhGNkVENDFCOTg0RTJDNkRBMkFBNkY1Pi9VPEZDMzc2NTYxOTQyQ0IzNTdENDJFQ0FEREM0NjA2RUExMjhCRjRFNUU0RTc1OEE0MTY0MDA0RTU2RkZGQTAxMDg+Pj4+PgpzdGFydHhyZWYKNDQ4CiUlRU9GCg==",
+        "JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguNQoKMSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdlcy9Db3VudCAxL01lZGlhQm94WzAgMCAyMDAgMTAwXS9LaWRzWzQgMCBSXT4+CmVuZG9iagoKMyAwIG9iago8PC9GaWx0ZXIvRmxhdGVEZWNvZGUvTGVuZ3RoIDY0Pj4Kc3RyZWFtCgiBG9ytZugLapXS4+oB+LlSEamxLxrBMmg+q78SNzloorvyInuZoQDPrQolgi/QkprPN3ia4MSybkZKGqvx1doKZW5kc3RyZWFtCmVuZG9iagoKNCAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL0NvbnRlbnRzIDMgMCBSL1Jlc291cmNlczw8L0ZvbnQ8PC9GIDEgMCBSPj4+Pj4+CmVuZG9iagoKNSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDA0MiAwMDAwMCBuIAowMDAwMDAwMTA2IDAwMDAwIG4gCjAwMDAwMDAxODAgMDAwMDAgbiAKMDAwMDAwMDMxMiAwMDAwMCBuIAowMDAwMDAwNDAyIDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgNi9Sb290IDUgMCBSL0lEWzw1OEVENTUyOTgxMzk0NUY1OEMyOEM5RkYzRjk5QjZCMj4oWGJFXDM0NCMxXDMzMFxccUBcMzI3XDM3MUpcMzUwVj8pXS9FbmNyeXB0PDwvRmlsdGVyL1N0YW5kYXJkL1IgNi9WIDUvTGVuZ3RoIDI1Ni9QIC00L0VuY3J5cHRNZXRhZGF0YSB0cnVlL1N0bUYvU3RkQ0YvU3RyRi9TdGRDRi9DRjw8L1N0ZENGPDwvQXV0aEV2ZW50L0RvY09wZW4vQ0ZNL0FFU1YzL0xlbmd0aCAzMj4+Pj4vTzxBNDdDQUQ0QkQ2RkM4RDFEMTAyRUFCMTc0M0M0NDk0NjYwM0ZCOEU2RTYzRkMwNjc0RkM2RUE3RTFGQ0M1NTYxMzI2RkUyMjNDQTMwN0REMkFBQzNBRjYwMzIwRkJCQTI+L1U8QzA4MEMzMDlGMzA0QUU0MEVBNUQ0Q0Y3MzkxRDAxM0VDMjFCQzYyNDZBM0NFQkExMTg3MTREQUY5NjAxOEYzRDg0QjQ2MEMzQjAwQTU3RjkxMTM2QUUyOEM2RkU4QUZCPi9PRTwyRDA5RjgzMUE5NzM2QzRFMEQwOUUwRTJGMDA5QTU1MDM1NzAwODVCQjY4QzcyQjA1NjdFMUM4NTAxMjIxODZCPi9VRTxCQUMyOTE5NEI1QjY2NjRCN0U3RDVGMUNGMjQ5OTQyRjU5MTQ0RTY5QjhGOTRCOTY1N0ZEOEM0NTcwQUExMTdFPi9QZXJtczwzODE5N0YwMjc3QjdBNDM3RjAzNjdGQ0ZDOTZCQTA3OD4+Pj4+CnN0YXJ0eHJlZgo0NDgKJSVFT0YK",
+    ]
+    for one in locked {
+        let (page, _) = first_page(decoded(one.clone()).view_of(), 50)
+        assert field(page, "html").contains(">Secret words</div>")
+    }
+    let pdf = one_page("BT /F 24 Tf 72 700 Td (Still here) Tj ET", "/Font << /F 5 0 R >>", [object("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")])
+    // Cut off before the table, and with the table's place told wrong.
+    let at = find(pdf.view_of(), 0, "xref")
+    if at is .Some(table) {
+        let (page, _) = first_page(pdf[..table], 50)
+        assert field(page, "html").contains(">Still here</div>")
+    }
+    let shifted: Vec<u8> = std.bytes.of_str("junk\n").clone()
+    for i in 0..pdf.len() { shifted.push(pdf[i]) }
+    let (page, _) = first_page(shifted.view_of(), 50)
+    assert field(page, "html").contains(">Still here</div>")
+}
+
+@overflow(wrap)
+priv fn next_random(seed: u64) -> u64 {
+    let x = seed
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x ^ (x << 17)
+}
+
+test "cut off and damaged files are read or refused, never more" {
+    let whole = rich()
+    let n = whole.len()
+    let cut: u64 = 0
+    while cut < n {
+        let _ = refused(whole[..cut])
+        cut += 97
+    }
+    let seed: u64 = 88172645463325252
+    for _ in 0..300 {
+        let bytes = whole.clone()
+        seed = next_random(seed)
+        let changes = 1 + seed % 8
+        for _ in 0..changes {
+            seed = next_random(seed)
+            let at = seed % bytes.len()
+            seed = next_random(seed)
+            bytes[at] = (seed % 256).to_u8()
+        }
+        let _ = refused(bytes.view_of())
+    }
+}
+
+test "damaged locked files and scans are read or refused" {
+    let seed: u64 = 362436069362436069
+    // Locked files that are damaged.
+    let locked = decoded("JVBERi0xLjcKJcK1wrYKJSBXcml0dGVuIGJ5IE11UERGIDEuMjguNQoKMSAwIG9iago8PC9UeXBlL0ZvbnQvU3VidHlwZS9UeXBlMS9CYXNlRm9udC9IZWx2ZXRpY2E+PgplbmRvYmoKCjIgMCBvYmoKPDwvVHlwZS9QYWdlcy9Db3VudCAxL01lZGlhQm94WzAgMCAyMDAgMTAwXS9LaWRzWzQgMCBSXT4+CmVuZG9iagoKMyAwIG9iago8PC9GaWx0ZXIvRmxhdGVEZWNvZGUvTGVuZ3RoIDY0Pj4Kc3RyZWFtCgiBG9ytZugLapXS4+oB+LlSEamxLxrBMmg+q78SNzloorvyInuZoQDPrQolgi/QkprPN3ia4MSybkZKGqvx1doKZW5kc3RyZWFtCmVuZG9iagoKNCAwIG9iago8PC9UeXBlL1BhZ2UvUGFyZW50IDIgMCBSL0NvbnRlbnRzIDMgMCBSL1Jlc291cmNlczw8L0ZvbnQ8PC9GIDEgMCBSPj4+Pj4+CmVuZG9iagoKNSAwIG9iago8PC9UeXBlL0NhdGFsb2cvUGFnZXMgMiAwIFI+PgplbmRvYmoKCnhyZWYKMCA2CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDA0MiAwMDAwMCBuIAowMDAwMDAwMTA2IDAwMDAwIG4gCjAwMDAwMDAxODAgMDAwMDAgbiAKMDAwMDAwMDMxMiAwMDAwMCBuIAowMDAwMDAwNDAyIDAwMDAwIG4gCgp0cmFpbGVyCjw8L1NpemUgNi9Sb290IDUgMCBSL0lEWzw1OEVENTUyOTgxMzk0NUY1OEMyOEM5RkYzRjk5QjZCMj4oWGJFXDM0NCMxXDMzMFxccUBcMzI3XDM3MUpcMzUwVj8pXS9FbmNyeXB0PDwvRmlsdGVyL1N0YW5kYXJkL1IgNi9WIDUvTGVuZ3RoIDI1Ni9QIC00L0VuY3J5cHRNZXRhZGF0YSB0cnVlL1N0bUYvU3RkQ0YvU3RyRi9TdGRDRi9DRjw8L1N0ZENGPDwvQXV0aEV2ZW50L0RvY09wZW4vQ0ZNL0FFU1YzL0xlbmd0aCAzMj4+Pj4vTzxBNDdDQUQ0QkQ2RkM4RDFEMTAyRUFCMTc0M0M0NDk0NjYwM0ZCOEU2RTYzRkMwNjc0RkM2RUE3RTFGQ0M1NTYxMzI2RkUyMjNDQTMwN0REMkFBQzNBRjYwMzIwRkJCQTI+L1U8QzA4MEMzMDlGMzA0QUU0MEVBNUQ0Q0Y3MzkxRDAxM0VDMjFCQzYyNDZBM0NFQkExMTg3MTREQUY5NjAxOEYzRDg0QjQ2MEMzQjAwQTU3RjkxMTM2QUUyOEM2RkU4QUZCPi9PRTwyRDA5RjgzMUE5NzM2QzRFMEQwOUUwRTJGMDA5QTU1MDM1NzAwODVCQjY4QzcyQjA1NjdFMUM4NTAxMjIxODZCPi9VRTxCQUMyOTE5NEI1QjY2NjRCN0U3RDVGMUNGMjQ5OTQyRjU5MTQ0RTY5QjhGOTRCOTY1N0ZEOEM0NTcwQUExMTdFPi9QZXJtczwzODE5N0YwMjc3QjdBNDM3RjAzNjdGQ0ZDOTZCQTA3OD4+Pj4+CnN0YXJ0eHJlZgo0NDgKJSVFT0YK")
+    for _ in 0..100 {
+        let bytes = locked.clone()
+        for _ in 0..3 {
+            seed = next_random(seed)
+            let at = seed % bytes.len()
+            seed = next_random(seed)
+            bytes[at] = (seed % 256).to_u8()
+        }
+        let _ = refused(bytes.view_of())
+    }
+    let scan = decoded("AAAAADAAAQAAABMAAAAYAAAAEAAAAAAAAAAAAAAAAAAAAgYgAQEAAAAdAAAAGAAAABAAAAAAAAAAAAAAEAAAAAOmff7//6wAAAADJgABAAAAIQAAAAoAAAADAAAABAAAAAoACAP//f8C/v7+BJok3///rA==")
+    for _ in 0..100 {
+        let bytes = scan.clone()
+        for _ in 0..3 {
+            seed = next_random(seed)
+            let at = seed % bytes.len()
+            seed = next_random(seed)
+            bytes[at] = (seed % 256).to_u8()
+        }
+        let pdf = one_page("/I Do", "/XObject << /I 5 0 R >>", [stream("/Subtype /Image /Width 24 /Height 16 /ColorSpace /DeviceGray /Filter /JBIG2Decode", bytes.view_of())])
+        let _ = refused(pdf.view_of())
+    }
+}
+
+test "numbers that are far too large are read or refused" {
+    for bad in ["999999999999", "-999999999999", "0", "0.0000001", "[]", "<<>>", "3 0 R", "4 0 R", "8 0 R"] {
+        let pdf = one_page("$bad $bad $bad $bad $bad $bad cm /X Do $bad w $bad $bad m $bad $bad l S BT /F $bad Tf $bad Tz $bad Tc (abc) Tj ET $bad $bad $bad $bad re f", "/XObject << /X 5 0 R >> /Font << /F 6 0 R >>", [
+            stream("/Subtype /Image /Width $bad /Height $bad /ColorSpace /DeviceRGB /BitsPerComponent $bad /Filter /CCITTFaxDecode /DecodeParms << /K $bad /Columns $bad >>", [1u8, 2, 3]),
+            object("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar $bad /Widths [$bad $bad] >>"),
+        ])
+        let _ = refused(pdf.view_of())
+        let odd = one_page("BI /W $bad /H $bad /BPC 16 /CS /RGB ID abc EI q /S sh Q /P cs /M scn 0 0 9 9 re f BT /T $bad Tf (ab) Tj ET", "/Shading << /S 5 0 R >> /Pattern << /M 6 0 R >> /ColorSpace << /P /Pattern >> /Font << /T 7 0 R >>", [
+            stream("/ShadingType 4 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [$bad 9999999999999999999999999 0 600 0 1 0 1 0 1]", [0u8, 0, 0, 9, 9, 9, 0, 255, 0, 9, 9, 9, 0, 0, 255, 9, 9, 9]),
+            object("<< /PatternType 1 /PaintType 1 /BBox [0 0 $bad $bad] /XStep $bad /YStep $bad >>"),
+            object("<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType0 /W [$bad [$bad $bad] $bad $bad $bad] /DW $bad >>] >>"),
+        ])
+        let _ = refused(odd.view_of())
+    }
+}

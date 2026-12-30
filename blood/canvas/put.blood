@@ -1,0 +1,210 @@
+/// Bringing what a piece of HTML says into the tree, with as few changes as possible.
+namespace design.canvas
+
+/// Changes one style property and keeps its place among the others; `.None` takes it away.
+pub fn Doc.set_style(mut d: Doc, id: Id, prop: str, value: Option<str>) {
+    let key = "$$"
+    key.push(prop)
+    let k: u64 = 2
+    loop {
+        let twice = "$key~$k"
+        if d.state.val(id, twice) is .None { break }
+        d.remove(id, twice)
+        k += 1
+    }
+    let .Some(new) = value else {
+        d.remove(id, key)
+        return
+    }
+    let place: Option<i64> = .None
+    let had = d.state.val(id, key)
+    if had is .Some(v) && v is .Json(j) && j is .List { items } {
+        place = .Some(if items.len() > 0 { items[0].as_i64() ?? 0 } else { 0 })
+    }
+    if place is .None {
+        let last: i64 = 0
+        for other in d.state.keys(id) {
+            let got = d.state.val(id, other)
+            if got is .Some(v) && v is .Json(j) && j is .List { items } {
+                let next: i64 = if items.len() > 0 && items[0].as_i64() is .Some(n) { n + 1 } else { 0 }
+                last = std.num.max<i64>(last, next)
+            }
+        }
+        place = .Some(last)
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_i64(place ?? 0))
+    items.push(.Str(new.clone()))
+    d.set(id, key, .List { items })
+}
+
+priv fn Doc.is_set(d: Doc, id: Id, key: str) -> bool {
+    d.state.has(id) && d.state.get(id, key) is .Some(_)
+}
+
+/// Makes a new part of a node, with all that is in it. `at`: its place among the others, or the end.
+pub fn Doc.put(mut d: Doc, parent: Place, at: Option<u64>, node: Node) -> Id {
+    if node.kind == "#use" {
+        let of = Id.parse(node.text("of") ?? "")
+        let known = of is .Some(m) && d.is_set(m, "@data-o-component")
+        // From another canvas, where that component is not: then it is what it looks like.
+        if !known && node.kids.len() > 0 { return d.put(parent, at, node.kids[0]) }
+        // A copy of a copy has the same settings and changes.
+        if node.id is .Some(id) && d.is_set(id, "of") && parent is .In(holder) { return d.double(id, holder, at) }
+    }
+    let count = d.state.count(parent)
+    let place: Option<u64> = if at is .Some(a) && a < count { .Some(a) } else { .None }
+    let id = d.create(parent, place)
+    d.set(id, "k", .Str(node.kind.clone()))
+    for i in 0..node.keys.len() {
+        d.value(id, node.keys[i], .Some(node.vals[i].clone()))
+    }
+    if node.kind != "#use" {
+        for i in 0..node.kids.len() {
+            let _ = d.put(.In(id), .None, node.kids[i])
+        }
+    }
+    id
+}
+
+/// Copies a part with all that is in it.
+pub fn Doc.double(mut d: Doc, id: Id, parent: Id, at: Option<u64>) -> Id {
+    // What is in it, read before anything is made: a part may be copied into itself.
+    let kids = d.state.children(id)
+    let count = d.state.count(.In(parent))
+    let place: Option<u64> = if at is .Some(a) { .Some(std.num.min<u64>(a, count)) } else { .None }
+    let new = d.create(.In(parent), place)
+    for key in d.state.keys(id) {
+        let text = d.state.text_of(id, key)
+        if text is .Some(t) {
+            let letters = d.state.letters(t)
+            let made = d.act(.Set { part: new, key: key.clone(), val: .NewText })
+            if !letters.is_empty() { let _ = d.act(.Type { text: made, after: .None, s: letters }) }
+        } else {
+            let got = d.state.json(id, key)
+            if got is .Some(v) { d.set(new, key, v.clone()) }
+        }
+    }
+    for kid in kids { let _ = d.double(kid, new, .None) }
+    new
+}
+
+/// Makes a part say what the node says: what stayed the same keeps its name and its history.
+pub fn Doc.become_node(mut d: Doc, id: Id, node: Node, bin: Id) {
+    if node.kind == "#use" { return }
+    for key in d.state.keys(id) {
+        if (key.starts_with("@") || key.starts_with("$$") || key == "t") && node.get(key) is .None { d.remove(id, key) }
+    }
+    for i in 0..node.keys.len() {
+        d.value(id, node.keys[i], .Some(node.vals[i].clone()))
+    }
+    d.fill(id, node.kids, bin)
+}
+
+/// Makes a part and all in it as it was in an older state of the same canvas. What is still there, also in the bin,
+/// is the same part again.
+pub fn Doc.return_to(mut d: Doc, old: State, id: Id, bin: Id) {
+    let frame = d.state.says(id, "k", "frame")
+    // Of a frame its place and name stay as they are.
+    for key in d.state.keys(id) {
+        if returned(key, frame) && old.val(id, key) is .None { d.remove(id, key) }
+    }
+    for key in old.keys(id) {
+        if !returned(key, frame) { continue }
+        let got = old.json(id, key)
+        if got is .Some(v) { d.value(id, key, .Some(v.clone())) }
+    }
+    let kids = old.children(id)
+    for c in d.state.children(id) {
+        if !kids.contains(c) { let _ = d.move_to(c, .In(bin), .None) }
+    }
+    for i in 0..kids.len() {
+        let c = kids[i]
+        let now = d.state.children(id)
+        if !(i < now.len() && now[i] == c) {
+            let _ = d.move_to(c, .In(id), .Some(i))
+        }
+        d.return_to(old, c, bin)
+    }
+}
+
+priv fn returned(key: str, frame: bool) -> bool {
+    key != "was" && key != "k" && (!frame || key == "w" || key == "h")
+}
+
+/// Makes what is in a part what these nodes say.
+pub fn Doc.fill(mut d: Doc, id: Id, kids: Vec<Node>, bin: Id) {
+    let free = d.state.children(id)
+    // First those that say who they are, then in order: the same text or class, then just the same kind.
+    // Something that stands in another frame stays there.
+    let here: Option<Id> = d.state.frame_of(id)
+    let found: Vec<Option<Id>> = []
+    let seen: Set<Id> = Set.new()
+    for i in 0..kids.len() {
+        let pick: Option<Id> = .None
+        if kids[i].id is .Some(x) && d.state.has(x) && d.state.kind(x) == kids[i].kind && x != id && !seen.contains(x) {
+            let theirs: Option<Id> = d.state.frame_of(x)
+            if theirs is .Some(f) {
+                if here is .Some(h) && f == h { pick = .Some(x) }
+            } else {
+                pick = .Some(x)
+            }
+        }
+        if pick is .Some(x) { let _ = seen.insert(x) }
+        found.push(pick)
+    }
+    free.retain { c => !seen.contains(c) }
+    for round in 0..2 {
+        let strict = round == 0
+        let from: u64 = 0
+        for n in 0..kids.len() {
+            if found[n] is .Some(_) { continue }
+            let i = from
+            while i < free.len() {
+                if d.like(free[i], kids[n], strict) {
+                    let c = try free.remove(i)
+                    if c is .Ok(x) { found[n] = .Some(x) }
+                    from = i
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    for c in free { let _ = d.move_to(c, .In(bin), .None) }
+    for at in 0..kids.len() {
+        let pick: Option<Id> = found[at]
+        if pick is .Some(c) {
+            let now = d.state.children(id)
+            if !(at < now.len() && now[at] == c) {
+                let _ = d.move_to(c, .In(id), .Some(at))
+            }
+            d.become_node(c, kids[at], bin)
+        } else {
+            let _ = d.put(.In(id), .Some(at), kids[at])
+        }
+    }
+}
+
+priv fn Doc.like(d: Doc, c: Id, node: Node, strict: bool) -> bool {
+    if d.state.kind(c) != node.kind { return false }
+    if strict && !(d.alike(c, node, "t") && d.alike(c, node, "@class") && d.alike(c, node, "@id")) { return false }
+    node.kind != "#use" || d.alike(c, node, "of")
+}
+
+priv fn Doc.alike(d: Doc, c: Id, node: Node, key: str) -> bool {
+    let a: Option<str> = d.state.get(c, key)
+    let b: Option<str> = node.text(key)
+    match a {
+        .Some(x) => b is .Some(y) && x == y,
+        .None => b is .None,
+    }
+}
+
+/// A frame with this page in it.
+pub fn Doc.frame(mut d: Doc, page: Id, name: str, html: str) -> Id {
+    let id = d.part(.In(page), "frame", .None)
+    d.set(id, "name", .Str(name.clone()))
+    for n in parse(html) { let _ = d.put(.In(id), .None, n) }
+    id
+}

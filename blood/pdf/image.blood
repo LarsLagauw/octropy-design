@@ -1,0 +1,288 @@
+/// Pictures inside a PDF, as pictures a browser shows: JPEG goes as it is, everything else as PNG.
+namespace design.pdf
+
+/// The most pixels one picture may have.
+const MOST_PIXELS: u64 = 40_000_000
+
+struct Spec {
+    w: u64
+    h: u64
+    bits: u64
+    space: u64
+    decode: Vec<f64>
+    /// One bit a pixel that says where to paint.
+    stencil: bool
+    /// Ranges of raw values that are not painted.
+    key: Vec<f64>
+    smooth: bool
+}
+
+struct Picture {
+    uri: str
+    w: u64
+    h: u64
+    /// A picture of its own that says how much of this one shows.
+    mask: str
+    smooth: bool
+}
+
+/// Where a picture is see-through: one value a pixel, 0 is not there.
+struct Alpha {
+    w: u64
+    h: u64
+    values: Vec<u8>
+}
+
+fn data_uri(kind: str, bytes: [u8]) -> str {
+    let out = "data:$kind;base64,"
+    out.push(std.enc.base64_str(bytes, .Standard))
+    out
+}
+
+/// A JPEG with the colour profile it was meant for written into it, unless it brings one.
+fn with_profile(jpeg: [u8], icc: [u8]) -> Vec<u8> {
+    let name: Vec<u8> = std.bytes.of_str("ICC_PROFILE").clone()
+    name.push(0)
+    let has = jpeg.len() < 2 || jpeg[0] != 255 || jpeg[1] != 216 || find(jpeg[..least(jpeg.len(), 100_000)], 0, "ICC_PROFILE") is .Some(_)
+    if has { return jpeg.to_vec() }
+    let out: Vec<u8> = [255u8, 216]
+    let piece: u64 = 65000
+    let pieces = (icc.len() + piece - 1) / piece
+    for k in 0..pieces {
+        let from = k * piece
+        let to = least(from + piece, icc.len())
+        out.push(255)
+        out.push(226)
+        push_word(mut out, 2 + name.len() + 2 + (to - from), 2)
+        for i in 0..name.len() { out.push(name[i]) }
+        out.push((k + 1).to_u8())
+        out.push(pieces.to_u8())
+        for i in from..to { out.push(icc[i]) }
+    }
+    for i in 2..jpeg.len() { out.push(jpeg[i]) }
+    out
+}
+
+fn png_chunk(mut out: Vec<u8>, kind: str, body: [u8]) {
+    push_word(mut out, body.len(), 4)
+    let from = out.len()
+    for i in 0..4 { out.push(kind.byte(i)) }
+    for i in 0..body.len() { out.push(body[i]) }
+    let sum = std.hash.crc32(out[from..out.len()])
+    push_word(mut out, sum.to_u64(), 4)
+}
+
+/// A PNG of 1 (grey), 3 (RGB) or 4 (RGBA) bytes a pixel.
+fn png(w: u64, h: u64, channels: u64, pixels: Vec<u8>) -> Vec<u8> {
+    let row = w * channels
+    // Each line as the difference with the one above: flat areas and gradients shrink well.
+    let raw: Vec<u8> = []
+    raw.reserve(h * (row + 1))
+    for y in 0..h {
+        raw.push(2)
+        for x in 0..row {
+            let at = y * row + x
+            let now: u8 = if at < pixels.len() { pixels[at] } else { 0 }
+            let above: u8 = if y > 0 && at - row < pixels.len() { pixels[at - row] } else { 0 }
+            raw.push(sub8(now, above))
+        }
+    }
+    let out: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    push_word(mut head, w, 4)
+    push_word(mut head, h, 4)
+    head.push(8)
+    head.push(if channels == 1 { 0 } else if channels == 3 { 2 } else { 6 })
+    head.push(0)
+    head.push(0)
+    head.push(0)
+    png_chunk(mut out, "IHDR", head.view_of())
+    let packed = std.compress.deflate.deflate_zlib(raw.view_of())
+    png_chunk(mut out, "IDAT", packed.view_of())
+    png_chunk(mut out, "IEND", head[..0])
+    out
+}
+
+@overflow(wrap)
+fn sub8(a: u8, b: u8) -> u8 {
+    a - b
+}
+
+/// Sample `n` of a line that begins at byte `from`.
+fn raw_sample(data: Vec<u8>, from: u64, n: u64, bits: u64) -> u64 {
+    if bits == 8 {
+        let at = from + n
+        return if at < data.len() { data[at].to_u64() } else { 0 }
+    }
+    if bits == 16 {
+        let at = from + n * 2
+        return if at + 1 < data.len() { (data[at].to_u64() << 8) | data[at + 1].to_u64() } else { 0 }
+    }
+    let at = from + n * bits / 8
+    if at >= data.len() { return 0 }
+    let shift = 8 - bits - (n * bits) % 8
+    (data[at].to_u64() >> shift) & ((1 << bits) - 1)
+}
+
+fn byte_of(v: f64) -> u8 {
+    if v <= 0.0 { 0 } else if v >= 1.0 { 255 } else { (v * 255.0 + 0.5).floor().to_u64().to_u8() }
+}
+
+/// The samples of a grey or stencil picture as see-through values.
+fn alpha_of(spec: Spec, data: Vec<u8>) -> Option<Alpha> {
+    if spec.w == 0 || spec.h == 0 || spec.w > 20_000 || spec.h > 20_000 || spec.w * spec.h > MOST_PIXELS { return .None }
+    let bits: u64 = if spec.stencil { 1 } else { spec.bits }
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
+    let top = ((1 << bits) - 1).to_f64()
+    let low: f64 = if spec.decode.len() > 1 { spec.decode[0] } else { 0.0 }
+    let high: f64 = if spec.decode.len() > 1 { spec.decode[1] } else { 1.0 }
+    let row = (spec.w * bits + 7) / 8
+    let values: Vec<u8> = []
+    values.reserve(spec.w * spec.h)
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let v = low + raw_sample(data, y * row, x, bits).to_f64() * (high - low) / top
+            // A stencil paints where the value is 0.
+            values.push(byte_of(if spec.stencil { 1.0 - v } else { v }))
+        }
+    }
+    .Some(Alpha { w: spec.w, h: spec.h, values })
+}
+
+fn Alpha.at(a: Alpha, x: u64, y: u64, w: u64, h: u64) -> u8 {
+    let px = x * a.w / w
+    let py = y * a.h / h
+    a.values[py * a.w + px]
+}
+
+fn Alpha.picture(a: Alpha) -> str {
+    let bytes = png(a.w, a.h, 1, a.values)
+    data_uri("image/png", bytes.view_of())
+}
+
+/// A stencil painted in one colour.
+fn painted(spec: Spec, data: Vec<u8>, rgb: (f64, f64, f64)) -> Option<Picture> {
+    let got = alpha_of(spec, data)
+    let .Some(a) = got else { return .None }
+    let pixels: Vec<u8> = []
+    pixels.reserve(a.w * a.h * 4)
+    let r = byte_of(rgb.0)
+    let g = byte_of(rgb.1)
+    let b = byte_of(rgb.2)
+    for i in 0..a.values.len() {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a.values[i])
+    }
+    let bytes = png(a.w, a.h, 4, pixels)
+    .Some(Picture { uri: data_uri("image/png", bytes.view_of()), w: a.w, h: a.h, mask: "", smooth: spec.smooth })
+}
+
+/// The picture of these samples; `alpha` from a mask of its own.
+fn picture(colors: Colors, spec: Spec, data: Unpacked, alpha: Option<Alpha>) -> Option<Picture> {
+    if spec.w == 0 || spec.h == 0 || spec.w > 30_000 || spec.h > 30_000 { return .None }
+    let mask = ""
+    if data.image == "DCTDecode" || data.image == "DCT" {
+        if alpha is .Some(a) { mask = a.picture() }
+        let icc: Vec<u8> = colors.profile(spec.space)
+        let uri = if icc.len() > 0 && icc.len() < 200_000 {
+            let tagged = with_profile(data.bytes.view_of(), icc.view_of())
+            data_uri("image/jpeg", tagged.view_of())
+        } else {
+            data_uri("image/jpeg", data.bytes.view_of())
+        }
+        return .Some(Picture { uri, w: spec.w, h: spec.h, mask, smooth: spec.smooth })
+    }
+    if data.image != "" || spec.w * spec.h > MOST_PIXELS { return .None }
+    let bits = spec.bits
+    if bits != 1 && bits != 2 && bits != 4 && bits != 8 && bits != 16 { return .None }
+    let parts = colors.size(spec.space)
+    if parts == 0 || parts > 32 { return .None }
+    let indexed = colors.spaces[spec.space] is .Indexed { .. }
+    let gray = colors.spaces[spec.space] is .Gray
+    let rgb = colors.spaces[spec.space] is .Rgb
+    let top = ((1 << bits) - 1).to_f64()
+    let usual = spec.decode.len() < 2 * parts
+    if !usual && !indexed {
+        usual = true
+        for i in 0..parts {
+            if spec.decode[2 * i] != 0.0 || spec.decode[2 * i + 1] != 1.0 { usual = false }
+        }
+    }
+    let row = (spec.w * parts * bits + 7) / 8
+    let see = alpha is .Some(_) || spec.key.len() >= 2 * parts
+    let channels: u64 = if see { 4 } else if gray { 1 } else { 3 }
+    let pixels: Vec<u8> = []
+    pixels.reserve(spec.w * spec.h * channels)
+    // Colours that were worked out before, by their samples.
+    let known: Map<u64, u32> = Map.new()
+    let samples: Vec<u64> = Vec.filled(parts, 0u64)
+    let data_bytes: Vec<u8> = data.bytes.clone()
+    for y in 0..spec.h {
+        for x in 0..spec.w {
+            let clear = spec.key.len() >= 2 * parts
+            let key: u64 = 0
+            for k in 0..parts {
+                let v = raw_sample(data_bytes, y * row, x * parts + k, bits)
+                samples[k] = v
+                key = hash_in(key, v)
+                if clear {
+                    if v.to_f64() < spec.key[2 * k] || v.to_f64() > spec.key[2 * k + 1] { clear = false }
+                }
+            }
+            if usual && bits == 8 && (gray || rgb) {
+                for k in 0..parts { pixels.push(samples[k].to_u8()) }
+                if see && gray {
+                    pixels.push(samples[0].to_u8())
+                    pixels.push(samples[0].to_u8())
+                }
+            } else {
+                let found: Option<u32> = known.get_cloned(key)
+                let packed: u32 = 0
+                if found is .Some(c) {
+                    packed = c
+                } else {
+                    let values: Vec<f64> = []
+                    for k in 0..parts {
+                        let v = samples[k].to_f64()
+                        if indexed {
+                            values.push(if spec.decode.len() > 1 { spec.decode[0] + v * (spec.decode[1] - spec.decode[0]) / top } else { v })
+                        } else if spec.decode.len() >= 2 * parts {
+                            values.push(spec.decode[2 * k] + v * (spec.decode[2 * k + 1] - spec.decode[2 * k]) / top)
+                        } else {
+                            values.push(v / top)
+                        }
+                    }
+                    let c = colors.rgb(spec.space, values, 0)
+                    packed = (byte_of(c.0).to_u32() << 16) | (byte_of(c.1).to_u32() << 8) | byte_of(c.2).to_u32()
+                    if known.len() < 70_000 { known.insert(key, packed) }
+                }
+                if channels == 1 {
+                    pixels.push((packed & 255).to_u8())
+                } else {
+                    pixels.push(((packed >> 16) & 255).to_u8())
+                    pixels.push(((packed >> 8) & 255).to_u8())
+                    pixels.push((packed & 255).to_u8())
+                }
+            }
+            if see {
+                let a: u8 = if clear {
+                    0
+                } else if alpha is .Some(m) {
+                    m.at(x, y, spec.w, spec.h)
+                } else {
+                    255
+                }
+                pixels.push(a)
+            }
+        }
+    }
+    let bytes = png(spec.w, spec.h, channels, pixels)
+    .Some(Picture { uri: data_uri("image/png", bytes.view_of()), w: spec.w, h: spec.h, mask, smooth: spec.smooth })
+}
+
+@overflow(wrap)
+fn hash_in(key: u64, v: u64) -> u64 {
+    key * 65599 + v + 1
+}

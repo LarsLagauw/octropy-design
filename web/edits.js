@@ -9,7 +9,7 @@ import { dropPoint } from './path.js'
 const px = v => round(v) + 'px'
 export const body = f => f.id + '#body'
 
-/* ---- the tree of layers, as Rust has it ---- */
+/* ---- the tree of layers, as the program has it ---- */
 
 const trees = new Map
 /** The layers of a frame: { all: [top layers], of: id → { one, parent, row (its brothers), at } } */

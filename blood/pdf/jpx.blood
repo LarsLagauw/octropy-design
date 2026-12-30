@@ -1,0 +1,1043 @@
+/// JPEG 2000 (ITU T.800) as `JPXDecode` pictures have it: the marker stream, alone or in its JP2 box. Not read:
+/// changes of progression order, packed packet headers and regions of interest (rare in practice).
+namespace design.pdf
+
+/// A decoded picture: `parts` samples of one byte each a pixel, and see-through values when it brings them.
+struct Raster {
+    w: u64
+    h: u64
+    parts: u64
+    samples: Vec<u8>
+    alpha: Vec<u8>
+}
+
+struct Comp {
+    depth: u64
+    signed: bool
+    dx: u64
+    dy: u64
+}
+
+struct Coding {
+    levels: u64
+    block_w: u64
+    block_h: u64
+    style: u64
+    reversible: bool
+    /// Exponents of the precinct sizes of each resolution: width, and height times 16.
+    precincts: Vec<u64>
+}
+
+struct Quant {
+    style: u64
+    guard: u64
+    /// Exponent times 2048, plus mantissa.
+    steps: Vec<u64>
+}
+
+struct Header {
+    x1: u64
+    y1: u64
+    x0: u64
+    y0: u64
+    tile_w: u64
+    tile_h: u64
+    tile_x: u64
+    tile_y: u64
+    comps: Vec<Comp>
+    markers: bool
+    end_marks: bool
+    order: u64
+    layers: u64
+    mixed: bool
+    coding: Vec<Coding>
+    quant: Vec<Quant>
+}
+
+fn Coding.plain() -> Coding {
+    Coding { levels: 5, block_w: 6, block_h: 6, style: 0, reversible: true, precincts: [] }
+}
+
+fn read_coding(d: [u8], at: u64, custom: bool) -> Option<Coding> {
+    let levels = be(d, at, 1)
+    let w = (be(d, at + 1, 1) & 15) + 2
+    let h = (be(d, at + 2, 1) & 15) + 2
+    if levels > 32 || w > 10 || h > 10 || w + h > 12 { return .None }
+    let out = Coding { levels, block_w: w, block_h: h, style: be(d, at + 3, 1), reversible: be(d, at + 4, 1) == 1, precincts: [] }
+    for r in 0..levels + 1 { out.precincts.push(if custom { be(d, at + 5 + r, 1) } else { 255 }) }
+    .Some(out)
+}
+
+fn read_quant(d: [u8], at: u64, length: u64) -> Quant {
+    let first = be(d, at, 1)
+    let out = Quant { style: first & 31, guard: first >> 5, steps: [] }
+    let i: u64 = 1
+    while i < length && out.steps.len() < 100 {
+        if out.style == 0 {
+            out.steps.push((be(d, at + i, 1) >> 3) << 11)
+            i += 1
+        } else {
+            out.steps.push(be(d, at + i, 2))
+            i += 2
+        }
+    }
+    out
+}
+
+/// One segment of a marker stream's header; `false` when it cannot be followed.
+fn Header.marker(mut h: Header, code: u64, d: [u8]) -> bool {
+    let many = h.comps.len()
+    let wide: u64 = if many > 256 { 2 } else { 1 }
+    if code == 0xFF52 {
+        let flags = be(d, 0, 1)
+        h.markers = (flags & 2) != 0
+        h.end_marks = (flags & 4) != 0
+        h.order = be(d, 1, 1)
+        h.layers = be(d, 2, 2)
+        h.mixed = be(d, 4, 1) == 1
+        let got = read_coding(d, 5, (flags & 1) != 0)
+        let .Some(c) = got else { return false }
+        for i in 0..h.coding.len() { h.coding[i] = c.clone() }
+    } else if code == 0xFF53 {
+        let i = be(d, 0, wide)
+        let got = read_coding(d, wide + 1, (be(d, wide, 1) & 1) != 0)
+        let .Some(c) = got else { return false }
+        if i < h.coding.len() { h.coding[i] = c.clone() }
+    } else if code == 0xFF5C {
+        let q = read_quant(d, 0, d.len())
+        for i in 0..h.quant.len() { h.quant[i] = q.clone() }
+    } else if code == 0xFF5D {
+        let i = be(d, 0, wide)
+        if i < h.quant.len() && d.len() > wide { h.quant[i] = read_quant(d, wide, d.len() - wide) }
+    } else if code == 0xFF5E || code == 0xFF5F || code == 0xFF60 || code == 0xFF61 {
+        return false
+    }
+    true
+}
+
+/// What the tile-parts of a tile hold: the settings its first one may change, and its packets.
+struct Tile {
+    header: Header
+    data: Vec<u8>
+}
+
+/// Reads the marker stream: the main header, then each tile's parts.
+fn codestream(d: [u8]) -> Option<(Header, Map<u64, Tile>)> {
+    if be(d, 0, 2) != 0xFF4F || be(d, 2, 2) != 0xFF51 { return .None }
+    let length = be(d, 4, 2)
+    let count = be(d, 40, 2)
+    if count == 0 || count > 8 || length < 38 + 3 * count { return .None }
+    let h = Header { x1: be(d, 8, 4), y1: be(d, 12, 4), x0: be(d, 16, 4), y0: be(d, 20, 4), tile_w: be(d, 24, 4), tile_h: be(d, 28, 4), tile_x: be(d, 32, 4), tile_y: be(d, 36, 4), comps: [], markers: false, end_marks: false, order: 0, layers: 1, mixed: false, coding: [], quant: [] }
+    if h.x1 <= h.x0 || h.y1 <= h.y0 || h.x1 - h.x0 > 20_000 || h.y1 - h.y0 > 20_000 || h.x1 > 1000000 || h.y1 > 1000000 || h.tile_w == 0 || h.tile_h == 0 || h.tile_x > h.x0 || h.tile_y > h.y0 { return .None }
+    for i in 0..count {
+        let s = be(d, 42 + 3 * i, 1)
+        let c = Comp { depth: (s & 127) + 1, signed: s >= 128, dx: be(d, 43 + 3 * i, 1), dy: be(d, 44 + 3 * i, 1) }
+        if c.depth > 16 || c.dx == 0 || c.dy == 0 { return .None }
+        h.comps.push(c)
+        h.coding.push(Coding.plain())
+        h.quant.push(Quant { style: 0, guard: 2, steps: [] })
+    }
+    if (h.x1 - h.x0) * (h.y1 - h.y0) * count > 50_000_000 { return .None }
+    let at = 4 + length
+    while at + 4 <= d.len() && be(d, at, 2) != 0xFF90 {
+        let code = be(d, at, 2)
+        let size = be(d, at + 2, 2)
+        if code < 0xFF00 || size < 2 || at + 2 + size > d.len() { return .None }
+        if !h.marker(code, d[at + 4..at + 2 + size]) { return .None }
+        at += 2 + size
+    }
+    let tiles: Map<u64, Tile> = Map.new()
+    let parts: u64 = 0
+    while at + 12 <= d.len() && be(d, at, 2) == 0xFF90 {
+        parts += 1
+        if parts > 20_000 { break }
+        let number = be(d, at + 4, 2)
+        if number >= up(h.x1 - h.tile_x, h.tile_w) * up(h.y1 - h.tile_y, h.tile_h) || number >= 10_000 { break }
+        let whole = be(d, at + 6, 4)
+        let part = be(d, at + 10, 1)
+        let end = if whole == 0 { d.len() } else { least(at + whole, d.len()) }
+        let p = at + 12
+        let tile: Tile = tiles.get_cloned(number) ?? Tile { header: h.clone(), data: [] }
+        while p + 2 <= end && be(d, p, 2) != 0xFF93 {
+            let code = be(d, p, 2)
+            let size = be(d, p + 2, 2)
+            if code < 0xFF00 || size < 2 || p + 2 + size > end { return .None }
+            if part == 0 || code != 0xFF52 && code != 0xFF53 && code != 0xFF5C && code != 0xFF5D {
+                if !tile.header.marker(code, d[p + 4..p + 2 + size]) { return .None }
+            }
+            p += 2 + size
+        }
+        p += 2
+        let from = least(p, end)
+        for i in from..end { tile.data.push(d[i]) }
+        tiles.insert(number, tile)
+        if end <= at { break }
+        at = end
+    }
+    .Some((h, tiles))
+}
+
+/// The bits of a packet header: after a byte of ones, the next starts with a zero that carries nothing.
+struct Packed {
+    at: u64
+    byte: u64
+    left: u64
+}
+
+fn Packed.bit(mut p: Packed, d: [u8]) -> u64 {
+    if p.left == 0 {
+        let stuffed = p.byte == 0xFF
+        p.byte = if p.at < d.len() { d[p.at].to_u64() } else { 0 }
+        p.at += 1
+        p.left = if stuffed { 7 } else { 8 }
+    }
+    p.left -= 1
+    (p.byte >> p.left) & 1
+}
+
+fn Packed.bits(mut p: Packed, d: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | p.bit(d) }
+    v
+}
+
+fn Packed.end(mut p: Packed) {
+    if p.byte == 0xFF { p.at += 1 }
+}
+
+/// A tree over the code blocks of a precinct, each node the smallest of the four below it.
+struct TagTree {
+    widths: Vec<u64>
+    starts: Vec<u64>
+    low: Vec<u64>
+    known: Vec<bool>
+}
+
+fn TagTree.new(w: u64, h: u64) -> TagTree {
+    let t = TagTree { widths: [], starts: [], low: [], known: [] }
+    let a = w
+    let b = h
+    let total: u64 = 0
+    loop {
+        t.widths.push(a)
+        t.starts.push(total)
+        total += a * b
+        if a <= 1 && b <= 1 { break }
+        a = (a + 1) / 2
+        b = (b + 1) / 2
+    }
+    t.low = Vec.filled(total, 0u64)
+    t.known = Vec.filled(total, false)
+    t
+}
+
+/// Whether the leaf's value is below `limit`, reading as far as that takes.
+fn TagTree.below(mut t: TagTree, x: u64, y: u64, limit: u64, mut bits: Packed, d: [u8]) -> bool {
+    let low: u64 = 0
+    let level = t.widths.len()
+    let found = false
+    while level > 0 {
+        level -= 1
+        let node = t.starts[level] + (y >> level) * t.widths[level] + (x >> level)
+        if t.low[node] > low { low = t.low[node] }
+        while low < limit && !t.known[node] {
+            if bits.bit(d) == 1 {
+                t.known[node] = true
+            } else {
+                low += 1
+            }
+        }
+        t.low[node] = low
+        found = t.known[node] && low < limit
+    }
+    found
+}
+
+/// A piece of a code block's data that is decoded as one.
+struct Segment {
+    passes: u64
+    data: Vec<u8>
+}
+
+struct Block {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+    included: bool
+    zeros: u64
+    passes: u64
+    lengths: u64
+    segments: Vec<Segment>
+}
+
+/// The code blocks of one precinct in one band.
+struct Group {
+    band: u64
+    wide: u64
+    blocks: Vec<Block>
+    included: TagTree
+    zeros: TagTree
+}
+
+struct Precinct {
+    groups: Vec<Group>
+    /// Where it lies on the finest grid, for the orders that go by place.
+    x: u64
+    y: u64
+}
+
+struct Band {
+    /// 0: low-pass both ways, 1: high across, 2: high down, 3: high both ways.
+    kind: u64
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+    exponent: u64
+    mantissa: u64
+    level: u64
+}
+
+struct Res {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+    bands: Vec<Band>
+    precincts: Vec<Precinct>
+}
+
+fn up(a: u64, by: u64) -> u64 {
+    (a + by - 1) / by
+}
+
+/// The resolutions of one component of a tile, with their bands, precincts and code blocks.
+fn layout(h: Header, c: u64, x0: u64, y0: u64, x1: u64, y1: u64, mut budget: u64) -> Option<Vec<Res>> {
+    let coding = h.coding[c].clone()
+    let quant = h.quant[c].clone()
+    let comp = h.comps[c]
+    let tx0 = up(x0, comp.dx)
+    let ty0 = up(y0, comp.dy)
+    let tx1 = up(x1, comp.dx)
+    let ty1 = up(y1, comp.dy)
+    let out: Vec<Res> = []
+    let levels = coding.levels
+    // Without the marker that says how the blocks are coded there is nothing to go on.
+    if coding.precincts.len() < levels + 1 { return .None }
+    for r in 0..levels + 1 {
+        let shift = levels - r
+        let res = Res { x0: up(tx0, 1 << shift), y0: up(ty0, 1 << shift), x1: up(tx1, 1 << shift), y1: up(ty1, 1 << shift), bands: [], precincts: [] }
+        let ppx = coding.precincts[r] & 15
+        let ppy = coding.precincts[r] >> 4
+        if r > 0 && (ppx == 0 || ppy == 0) { return .None }
+        let level = if r == 0 { levels } else { levels - r + 1 }
+        let kinds: Vec<u64> = if r == 0 { [0] } else { [1, 2, 3] }
+        for kind in kinds {
+            let right: u64 = if kind == 1 || kind == 3 { 1 } else { 0 }
+            let down: u64 = if kind >= 2 { 1 } else { 0 }
+            let half: u64 = if level == 0 { 0 } else { 1 << (level - 1) }
+            let step: u64 = 1 << level
+            let bx0 = if tx0 > half * right { up(tx0 - half * right, step) } else { 0 }
+            let by0 = if ty0 > half * down { up(ty0 - half * down, step) } else { 0 }
+            let bx1 = if tx1 > half * right { up(tx1 - half * right, step) } else { 0 }
+            let by1 = if ty1 > half * down { up(ty1 - half * down, step) } else { 0 }
+            let index: u64 = if r == 0 { 0 } else { 3 * (r - 1) + kind }
+            let exponent: u64 = 0
+            let mantissa: u64 = 0
+            if quant.style == 1 && quant.steps.len() > 0 {
+                // One step for all, its exponent falling with the level.
+                let base = quant.steps[0]
+                let e = (base >> 11) + level
+                exponent = if e > levels { e - levels } else { 0 }
+                mantissa = base & 2047
+            } else if index < quant.steps.len() {
+                exponent = quant.steps[index] >> 11
+                mantissa = quant.steps[index] & 2047
+            } else {
+                return .None
+            }
+            res.bands.push(Band { kind, x0: bx0, y0: by0, x1: bx1, y1: by1, exponent, mantissa, level })
+        }
+        let pw: u64 = 1 << ppx
+        let ph: u64 = 1 << ppy
+        let across = if res.x1 > res.x0 { up(res.x1, pw) - res.x0 / pw } else { 0 }
+        let downward = if res.y1 > res.y0 { up(res.y1, ph) - res.y0 / ph } else { 0 }
+        if across * downward > 20_000 { return .None }
+        let less: u64 = if r == 0 { 0 } else { 1 }
+        let cbw = least(coding.block_w, ppx - less)
+        let cbh = least(coding.block_h, ppy - less)
+        for j in 0..downward {
+            for i in 0..across {
+                let px = res.x0 / pw + i
+                let py = res.y0 / ph + j
+                let precinct = Precinct { groups: [], x: least(x1, std.num.max<u64>(x0, px * pw * (1 << shift) * comp.dx)), y: least(y1, std.num.max<u64>(y0, py * ph * (1 << shift) * comp.dy)) }
+                for b in 0..res.bands.len() {
+                    let band = res.bands[b]
+                    let gx0 = std.num.max<u64>(band.x0, px * (pw >> less))
+                    let gy0 = std.num.max<u64>(band.y0, py * (ph >> less))
+                    let gx1 = least(band.x1, (px + 1) * (pw >> less))
+                    let gy1 = least(band.y1, (py + 1) * (ph >> less))
+                    let wide: u64 = 0
+                    let high: u64 = 0
+                    if gx1 > gx0 && gy1 > gy0 {
+                        wide = up(gx1, 1 << cbw) - (gx0 >> cbw)
+                        high = up(gy1, 1 << cbh) - (gy0 >> cbh)
+                    }
+                    if wide * high >= budget { return .None }
+                    budget -= wide * high + 1
+                    let blocks: Vec<Block> = []
+                    for y in 0..high {
+                        for x in 0..wide {
+                            let ax = ((gx0 >> cbw) + x) << cbw
+                            let ay = ((gy0 >> cbh) + y) << cbh
+                            blocks.push(Block { x0: std.num.max<u64>(ax, gx0), y0: std.num.max<u64>(ay, gy0), x1: least(ax + (1 << cbw), gx1), y1: least(ay + (1 << cbh), gy1), included: false, zeros: 0, passes: 0, lengths: 3, segments: [] })
+                        }
+                    }
+                    precinct.groups.push(Group { band: b, wide, blocks, included: TagTree.new(wide, high), zeros: TagTree.new(wide, high) })
+                }
+                res.precincts.push(precinct)
+            }
+        }
+        out.push(res)
+    }
+    .Some(out)
+}
+
+/// The most passes a segment of a block may hold.
+fn segment_room(style: u64, index: u64) -> u64 {
+    if (style & 4) != 0 { return 1 }
+    if (style & 1) != 0 {
+        return if index == 0 { 10 } else if index % 2 == 1 { 2 } else { 1 }
+    }
+    1000
+}
+
+/// One packet: what a layer adds to the blocks of one precinct.
+fn packet(mut p: Precinct, style: u64, layer: u64, h: Header, d: [u8], mut at: u64) -> bool {
+    if h.markers && be(d, at, 2) == 0xFF91 { at += 6 }
+    let bits = Packed { at, byte: 0, left: 0 }
+    // What is to follow the header: block and segment, and how many bytes.
+    let wanted: Vec<(u64, u64, u64, u64)> = []
+    if bits.bit(d) == 1 {
+        for g in 0..p.groups.len() {
+            let wide = p.groups[g].wide
+            for i in 0..p.groups[g].blocks.len() {
+                let x = i % wide
+                let y = i / wide
+                let first = !p.groups[g].blocks[i].included
+                let here = if first {
+                    p.groups[g].included.below(x, y, layer + 1, mut bits, d)
+                } else {
+                    bits.bit(d) == 1
+                }
+                if !here { continue }
+                if first {
+                    let zeros: u64 = 1
+                    while zeros < 80 && !p.groups[g].zeros.below(x, y, zeros, mut bits, d) { zeros += 1 }
+                    p.groups[g].blocks[i].zeros = zeros - 1
+                    p.groups[g].blocks[i].included = true
+                }
+                let passes: u64 = 1
+                if bits.bit(d) == 1 {
+                    passes = 2
+                    if bits.bit(d) == 1 {
+                        let two = bits.bits(d, 2)
+                        passes = 3 + two
+                        if two == 3 {
+                            let five = bits.bits(d, 5)
+                            passes = 6 + five
+                            if five == 31 { passes = 37 + bits.bits(d, 7) }
+                        }
+                    }
+                }
+                let more: u64 = 0
+                while more < 40 && bits.bit(d) == 1 { more += 1 }
+                p.groups[g].blocks[i].lengths += more
+                let rest = passes
+                while rest > 0 {
+                    let n = p.groups[g].blocks[i].segments.len()
+                    let room: u64 = 0
+                    if n > 0 {
+                        let had = p.groups[g].blocks[i].segments[n - 1].passes
+                        let most = segment_room(style, n - 1)
+                        if most > had { room = most - had }
+                    }
+                    if room == 0 {
+                        if n > 200 { return false }
+                        p.groups[g].blocks[i].segments.push(Segment { passes: 0, data: [] })
+                        room = segment_room(style, n)
+                        n += 1
+                    }
+                    let now = least(rest, room)
+                    let log: u64 = 0
+                    while (2 << log) <= now { log += 1 }
+                    let size = p.groups[g].blocks[i].lengths + log
+                    if size > 32 { return false }
+                    let length = bits.bits(d, size)
+                    p.groups[g].blocks[i].segments[n - 1].passes += now
+                    p.groups[g].blocks[i].passes += now
+                    wanted.push((g, i, n - 1, length))
+                    rest -= now
+                }
+                if p.groups[g].blocks[i].passes > 200 { return false }
+            }
+        }
+    }
+    bits.end()
+    at = bits.at
+    if h.end_marks && be(d, at, 2) == 0xFF92 { at += 2 }
+    for w in wanted {
+        let have = if at < d.len() { least(w.3, d.len() - at) } else { 0 }
+        for k in 0..have { p.groups[w.0].blocks[w.1].segments[w.2].data.push(d[at + k]) }
+        at += w.3
+    }
+    true
+}
+
+/// Goes through the packets of a tile in the order the file says.
+fn packets(h: Header, mut comps: Vec<Vec<Res>>, d: [u8]) -> bool {
+    let at: u64 = 0
+    let done: u64 = 0
+    // Component, resolution, precinct.
+    let all: Vec<(u64, u64, u64)> = []
+    let top: u64 = 0
+    for c in 0..comps.len() {
+        for r in 0..comps[c].len() {
+            if r >= top { top = r + 1 }
+            for p in 0..comps[c][r].precincts.len() { all.push((c, r, p)) }
+        }
+    }
+    let layers = least(h.layers, 1000)
+    if all.len() * layers > 2_000_000 { return false }
+    if h.order <= 1 {
+        for outer in 0..(if h.order == 0 { layers } else { top }) {
+            for inner in 0..(if h.order == 0 { top } else { layers }) {
+                let layer = if h.order == 0 { outer } else { inner }
+                let r = if h.order == 0 { inner } else { outer }
+                for one in all {
+                    if one.1 != r { continue }
+                    if at >= d.len() { return true }
+                    if !packet(mut comps[one.0][one.1].precincts[one.2], h.coding[one.0].style, layer, h, d, mut at) { return false }
+                }
+            }
+        }
+        return true
+    }
+    // By place: sort, then every layer of each.
+    let keys: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        let one = all[i]
+        let p: view Precinct = comps[one.0][one.1].precincts[one.2]
+        let place = p.y * 2000000 + p.x
+        let key: u64 = match h.order {
+            2 => (one.1 << 48) + (place << 6) + one.0,
+            3 => (place << 14) + (one.0 << 8) + one.1,
+            _ => (one.0 << 56) + (place << 8) + one.1,
+        }
+        keys.push((key, i))
+    }
+    keys.sort()
+    for k in keys {
+        let one = all[k.1]
+        for layer in 0..layers {
+            if at >= d.len() { return true }
+            if !packet(mut comps[one.0][one.1].precincts[one.2], h.coding[one.0].style, layer, h, d, mut at) { return false }
+        }
+        done += 1
+    }
+    true
+}
+
+/// The coder's state for one code block (tier 1). Each sample: 1 significant, 2 visited in this plane,
+/// 4 refined before, 8 negative.
+struct Coder {
+    w: u64
+    h: u64
+    flags: Vec<u8>
+    values: Vec<u32>
+    /// The lowest bit plane that told something about each sample.
+    planes: Vec<u8>
+    states: Vec<u8>
+    mq: Mq
+    raw: bool
+    raw_at: u64
+    raw_byte: u64
+    raw_left: u64
+    kind: u64
+    causal: bool
+}
+
+fn fresh_states() -> Vec<u8> {
+    let s: Vec<u8> = Vec.filled(19, 0u8)
+    s[0] = 8
+    s[17] = 6
+    s[18] = 92
+    s
+}
+
+fn Coder.flag(c: Coder, x: u64, y: u64) -> u64 {
+    c.flags[y * (c.w + 2) + x].to_u64()
+}
+
+/// Significant neighbours of the sample at (x, y), counted from 1: across, down and on the corners.
+fn Coder.around(c: Coder, x: u64, y: u64) -> (u64, u64, u64) {
+    let across = (c.flag(x - 1, y) & 1) + (c.flag(x + 1, y) & 1)
+    let down = c.flag(x, y - 1) & 1
+    let corners = (c.flag(x - 1, y - 1) & 1) + (c.flag(x + 1, y - 1) & 1)
+    // With causal contexts the next stripe is not looked at.
+    if !(c.causal && (y - 1) % 4 == 3) {
+        down += c.flag(x, y + 1) & 1
+        corners += (c.flag(x - 1, y + 1) & 1) + (c.flag(x + 1, y + 1) & 1)
+    }
+    (across, down, corners)
+}
+
+fn zero_context(kind: u64, across: u64, down: u64, corners: u64) -> u64 {
+    if kind == 3 {
+        let straight = across + down
+        if corners >= 3 { return 8 }
+        if corners == 2 { return if straight >= 1 { 7 } else { 6 } }
+        if corners == 1 { return if straight >= 2 { 5 } else if straight == 1 { 4 } else { 3 } }
+        return if straight >= 2 { 2 } else { straight }
+    }
+    // For the band that is high across, the two directions change places.
+    let h = if kind == 1 { down } else { across }
+    let v = if kind == 1 { across } else { down }
+    if h == 2 { return 8 }
+    if h == 1 { return if v >= 1 { 7 } else if corners >= 1 { 6 } else { 5 } }
+    if v == 2 { return 4 }
+    if v == 1 { return 3 }
+    if corners >= 2 { 2 } else { corners }
+}
+
+fn Coder.lean(c: Coder, x: u64, y: u64) -> i64 {
+    let f = c.flag(x, y)
+    if (f & 1) == 0 { 0 } else if (f & 8) != 0 { -1 } else { 1 }
+}
+
+fn Coder.take_raw(mut c: Coder) -> u64 {
+    if c.raw_left == 0 {
+        let stuffed = c.raw_byte == 0xFF
+        c.raw_byte = c.mq.byte(c.raw_at)
+        c.raw_at += 1
+        c.raw_left = if stuffed { 7 } else { 8 }
+    }
+    c.raw_left -= 1
+    (c.raw_byte >> c.raw_left) & 1
+}
+
+/// A sample became significant: its sign, and its bit.
+fn Coder.found(mut c: Coder, x: u64, y: u64, plane: u64) {
+    let negative: u64 = 0
+    if c.raw {
+        negative = c.take_raw()
+    } else {
+        let h = c.lean(x - 1, y) + c.lean(x + 1, y)
+        let below: i64 = if c.causal && (y - 1) % 4 == 3 { 0 } else { c.lean(x, y + 1) }
+        let v = c.lean(x, y - 1) + below
+        let hs: i64 = if h > 0 { 1 } else if h < 0 { -1 } else { 0 }
+        let vs: i64 = if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+        let flip: u64 = if hs < 0 || hs == 0 && vs < 0 { 1 } else { 0 }
+        let a = if hs < 0 { -hs } else { hs }
+        let b = if flip == 1 { -vs } else { vs }
+        let context: u64 = if a == 1 { (12 + b).to_u64() } else if b == 0 { 9 } else { 10 }
+        negative = c.mq.bit(mut c.states, context) ^ flip
+    }
+    let at = y * (c.w + 2) + x
+    c.flags[at] |= (1 + 8 * negative).to_u8()
+    c.values[(y - 1) * c.w + x - 1] |= 1u32 << plane.to_u32()
+    c.planes[(y - 1) * c.w + x - 1] = plane.to_u8()
+}
+
+/// The significance pass (0), the refinement pass (1) or the cleanup pass (2) of one bit plane.
+fn Coder.pass(mut c: Coder, which: u64, plane: u64) {
+    let y0: u64 = 0
+    while y0 < c.h {
+        for x in 1..c.w + 1 {
+            let y = y0 + 1
+            let last = least(y0 + 4, c.h)
+            if which == 2 && y0 + 4 <= c.h {
+                // A column of four with nothing around them is often all zero: told at once.
+                let quiet = true
+                for k in y..y + 4 {
+                    let n = c.around(x, k)
+                    if (c.flag(x, k) & 3) != 0 || n.0 + n.1 + n.2 != 0 {
+                        quiet = false
+                        break
+                    }
+                }
+                if quiet {
+                    if c.mq.bit(mut c.states, 17) == 0 { continue }
+                    let run = c.mq.bit(mut c.states, 18) << 1
+                    run |= c.mq.bit(mut c.states, 18)
+                    c.found(x, y + run, plane)
+                    y += run + 1
+                }
+            }
+            while y <= last {
+                let at = y * (c.w + 2) + x
+                let f = c.flags[at].to_u64()
+                if which == 0 {
+                    if (f & 1) == 0 {
+                        let n = c.around(x, y)
+                        if n.0 + n.1 + n.2 > 0 {
+                            let one = if c.raw { c.take_raw() } else { c.mq.bit(mut c.states, zero_context(c.kind, n.0, n.1, n.2)) }
+                            if one == 1 { c.found(x, y, plane) }
+                            c.flags[at] |= 2
+                        }
+                    }
+                } else if which == 1 {
+                    if (f & 3) == 1 {
+                        let n = c.around(x, y)
+                        let context: u64 = if (f & 4) != 0 { 16 } else if n.0 + n.1 + n.2 > 0 { 15 } else { 14 }
+                        let one = if c.raw { c.take_raw() } else { c.mq.bit(mut c.states, context) }
+                        if one == 1 { c.values[(y - 1) * c.w + x - 1] |= 1u32 << plane.to_u32() }
+                        c.planes[(y - 1) * c.w + x - 1] = plane.to_u8()
+                        c.flags[at] |= 4
+                    }
+                } else {
+                    if (f & 3) == 0 {
+                        let n = c.around(x, y)
+                        if c.mq.bit(mut c.states, zero_context(c.kind, n.0, n.1, n.2)) == 1 { c.found(x, y, plane) }
+                    }
+                    c.flags[at] &= 253u8
+                }
+                y += 1
+            }
+        }
+        y0 += 4
+    }
+}
+
+/// The values of one code block: magnitudes and signs, `top` the bit plane it starts on. Also, for each, the
+/// lowest plane that told something about it.
+fn decode_block(block: Block, kind: u64, style: u64, top: u64, mut out: Vec<i32>, mut reached: Vec<u8>) {
+    let w = block.x1 - block.x0
+    let h = block.y1 - block.y0
+    let c = Coder { w, h, flags: Vec.filled((w + 2) * (h + 2), 0u8), values: Vec.filled(w * h, 0u32), planes: Vec.filled(w * h, 0u8), states: fresh_states(), mq: Mq.new([]), raw: false, raw_at: 0, raw_byte: 0, raw_left: 0, kind, causal: (style & 8) != 0 }
+    let pass: u64 = 0
+    let plane = top
+    for s in 0..block.segments.len() {
+        let segment: view Segment = block.segments[s]
+        let raw_segment = (style & 1) != 0 && pass >= 10 && (pass - 1) % 3 != 2
+        if raw_segment {
+            c.mq = Mq.new(segment.data.view_of())
+            c.raw_at = 0
+            c.raw_byte = 0
+            c.raw_left = 0
+        } else {
+            c.mq = Mq.new(segment.data.view_of())
+        }
+        for _ in 0..segment.passes {
+            let which: u64 = if pass == 0 { 2 } else { (pass - 1) % 3 }
+            if pass > 0 && which == 0 {
+                if plane == 0 { break }
+                plane -= 1
+            }
+            c.raw = (style & 1) != 0 && pass >= 10 && which != 2
+            c.pass(which, plane)
+            if which == 2 && (style & 32) != 0 {
+                for _ in 0..4 { let _ = c.mq.bit(mut c.states, 18) }
+            }
+            if (style & 2) != 0 { c.states = fresh_states() }
+            pass += 1
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let v = c.values[y * w + x].to_u64()
+            let negative = (c.flags[(y + 1) * (w + 2) + x + 1] & 8) != 0
+            let value = least(v, 1 << 30).to_i64().to_i32()
+            out.push(if negative { -value } else { value })
+        }
+    }
+    reached = c.planes.clone()
+}
+
+/// An index of a signal of `n` mirrored at both ends.
+fn mirrored(i: i64, n: i64) -> u64 {
+    if n == 1 { return 0 }
+    let period = 2 * (n - 1)
+    let k = i % period
+    if k < 0 { k += period }
+    if k >= n { k = period - k }
+    k.to_u64()
+}
+
+/// The inverse wavelet step along one line; `odd` when its first sample is a high-pass one.
+fn synthesise(mut line: Vec<f32>, odd: u64, reversible: bool, mut work: Vec<f32>) {
+    let n = line.len()
+    if n == 1 {
+        if odd == 1 { line[0] = if reversible { (line[0] / 2.0).trunc() } else { line[0] / 2.0 } }
+        return
+    }
+    let edge: i64 = 6
+    work.truncate(0)
+    for i in -edge..n.to_i64() + edge { work.push(line[mirrored(i, n.to_i64())]) }
+    let size = work.len()
+    // Place `i` of `work` holds a low-pass sample when `base + i` is even (the margin is an even number).
+    let base = odd
+    if reversible {
+        let i: u64 = 1
+        while i + 1 < size {
+            if (base + i) % 2 == 0 { work[i] -= floor32((work[i - 1] + work[i + 1] + 2.0) / 4.0) }
+            i += 1
+        }
+        i = 2
+        while i + 2 < size {
+            if (base + i) % 2 == 1 { work[i] += floor32((work[i - 1] + work[i + 1]) / 2.0) }
+            i += 1
+        }
+    } else {
+        for i in 0..size { work[i] *= if (base + i) % 2 == 0 { 1.2301741 } else { 0.8128931 } }
+        lift(mut work, base, 0, 0.4435069, 1)
+        lift(mut work, base, 1, 0.8829111, 2)
+        lift(mut work, base, 0, -0.05298012, 3)
+        lift(mut work, base, 1, -1.5861343, 4)
+    }
+    for i in 0..n { line[i] = work[i + 6] }
+}
+
+fn lift(mut work: Vec<f32>, base: u64, parity: u64, factor: f32, from: u64) {
+    let i = from
+    while i + from < work.len() {
+        if (base + i) % 2 == parity { work[i] -= factor * (work[i - 1] + work[i + 1]) }
+        i += 1
+    }
+}
+
+fn floor32(v: f32) -> f32 {
+    let t = v.trunc()
+    if t > v { t - 1.0 } else { t }
+}
+
+/// The samples of one component of a tile, before the shifts and the colour mixing.
+fn component(h: Header, c: u64, res: Vec<Res>) -> Vec<f32> {
+    let coding = h.coding[c].clone()
+    let quant = h.quant[c].clone()
+    let depth = h.comps[c].depth
+    let plane: Vec<f32> = []
+    for r in 0..res.len() {
+        let x0 = res[r].x0
+        let y0 = res[r].y0
+        let w = res[r].x1 - res[r].x0
+        let height = res[r].y1 - res[r].y0
+        let next: Vec<f32> = Vec.filled(w * height, 0.0f32)
+        // What the resolution below gave goes to the even places.
+        if r > 0 {
+            let bx0 = res[r - 1].x0
+            let by0 = res[r - 1].y0
+            let bw = res[r - 1].x1 - bx0
+            let bh = res[r - 1].y1 - by0
+            for j in 0..bh {
+                for i in 0..bw {
+                    let x = (bx0 + i) * 2
+                    let y = (by0 + j) * 2
+                    if x >= x0 && y >= y0 && x - x0 < w && y - y0 < height { next[(y - y0) * w + x - x0] = plane[j * bw + i] }
+                }
+            }
+        }
+        for p in 0..res[r].precincts.len() {
+            for g in 0..res[r].precincts[p].groups.len() {
+                let which = res[r].precincts[p].groups[g].band
+                let band = res[r].bands[which]
+                let gain: u64 = if band.kind == 0 { 0 } else if band.kind == 3 { 2 } else { 1 }
+                let planes = quant.guard + band.exponent
+                let step: f64 = if coding.reversible || quant.style == 0 { 1.0 } else { (1.0 + band.mantissa.to_f64() / 2048.0) * std.f64.pow(2.0, (depth + gain).to_f64() - band.exponent.to_f64()) }
+                let right: u64 = if band.kind == 1 || band.kind == 3 { 1 } else { 0 }
+                let down: u64 = if band.kind >= 2 { 1 } else { 0 }
+                for b in 0..res[r].precincts[p].groups[g].blocks.len() {
+                    let block: view Block = res[r].precincts[p].groups[g].blocks[b]
+                    if !block.included || planes < block.zeros + 2 || planes - block.zeros - 2 > 29 { continue }
+                    let values: Vec<i32> = []
+                    let reached: Vec<u8> = []
+                    decode_block(block, band.kind, coding.style, planes - block.zeros - 2, mut values, mut reached)
+                    let bw = block.x1 - block.x0
+                    for j in 0..block.y1 - block.y0 {
+                        for i in 0..bw {
+                            let raw = values[j * bw + i]
+                            if raw == 0 { continue }
+                            // Halfway into what was left out.
+                            let lowest = reached[j * bw + i].to_u64()
+                            let half: f64 = if lowest > 0 { (1u64 << (lowest - 1)).to_f64() } else if coding.reversible { 0.0 } else { 0.5 }
+                            let value = raw.to_f64() + (if raw > 0 { half } else { -half })
+                            let scaled: f32 = if coding.reversible { value.trunc().to_f32() } else { (value * step).to_f32() }
+                            // Where this sample lies on the grid of the resolution.
+                            let x = if r == 0 { block.x0 + i } else { (block.x0 + i) * 2 + right }
+                            let y = if r == 0 { block.y0 + j } else { (block.y0 + j) * 2 + down }
+                            if x >= x0 && y >= y0 && x - x0 < w && y - y0 < height { next[(y - y0) * w + x - x0] = scaled }
+                        }
+                    }
+                }
+            }
+        }
+        if r > 0 && w > 0 && height > 0 {
+            let work: Vec<f32> = []
+            let line: Vec<f32> = Vec.filled(w, 0.0f32)
+            for j in 0..height {
+                for i in 0..w { line[i] = next[j * w + i] }
+                synthesise(mut line, x0 % 2, coding.reversible, mut work)
+                for i in 0..w { next[j * w + i] = line[i] }
+            }
+            let column: Vec<f32> = Vec.filled(height, 0.0f32)
+            for i in 0..w {
+                for j in 0..height { column[j] = next[j * w + i] }
+                synthesise(mut column, y0 % 2, coding.reversible, mut work)
+                for j in 0..height { next[j * w + i] = column[j] }
+            }
+        }
+        plane = next
+    }
+    plane
+}
+
+/// A sample shifted, clamped and brought to eight bits.
+fn level(v: f32, comp: Comp) -> u8 {
+    let top: f64 = ((1u64 << comp.depth) - 1).to_f64()
+    let shifted: f64 = v.to_f64() + (1u64 << (comp.depth - 1)).to_f64()
+    let x: f64 = if shifted < 0.0 || !std.f64.is_finite(shifted) { 0.0 } else if shifted > top { top } else { shifted }
+    let whole = (x + 0.5).floor()
+    (whole * 255.0 / top + 0.5).floor().to_u64().to_u8()
+}
+
+/// What a JP2 file says around its marker stream: the stream, and which channel is the see-through one.
+fn boxes(d: [u8]) -> (u64, u64, Option<u64>) {
+    if be(d, 0, 4) != 12 || be(d, 4, 4) != 0x6A502020 { return (0, d.len(), .None) }
+    let from: u64 = 0
+    let to: u64 = 0
+    let alpha: Option<u64> = .None
+    let at: u64 = 0
+    let end = d.len()
+    let steps: u64 = 0
+    while at + 8 <= end && steps < 1000 {
+        steps += 1
+        let size = be(d, at, 4)
+        let kind = be(d, at + 4, 4)
+        let head: u64 = 8
+        if size == 1 {
+            size = be(d, at + 8, 8)
+            head = 16
+        }
+        if size == 0 { size = end - at }
+        if size < head || size > end - at { size = end - at }
+        if kind == 0x6A703268 {
+            // The header box holds others: go on inside it.
+            at += head
+            continue
+        }
+        if kind == 0x6A703263 {
+            from = at + head
+            to = at + size
+        }
+        if kind == 0x63646566 {
+            let count = be(d, at + head, 2)
+            for i in 0..least(count, 8) {
+                let e = at + head + 2 + 6 * i
+                if be(d, e + 2, 2) == 1 || be(d, e + 2, 2) == 2 { alpha = .Some(be(d, e, 2)) }
+            }
+        }
+        at += size
+    }
+    (from, to, alpha)
+}
+
+/// Decodes a `JPXDecode` picture, taking its samples off the page's allowance.
+fn jpx(data: [u8], mut left: u64) -> Option<Raster> {
+    let found = boxes(data)
+    if found.1 <= found.0 { return .None }
+    let got = codestream(data[found.0..found.1])
+    let .Some(x) = got else { return .None }
+    let h = x.0.clone()
+    let count = h.comps.len()
+    // The picture is as fine as its finest component.
+    let fine_x: u64 = h.comps[0].dx
+    let fine_y: u64 = h.comps[0].dy
+    for c in h.comps {
+        fine_x = least(fine_x, c.dx)
+        fine_y = least(fine_y, c.dy)
+    }
+    let first = up(h.x0, fine_x)
+    let top = up(h.y0, fine_y)
+    let w = up(h.x1, fine_x) - first
+    let height = up(h.y1, fine_y) - top
+    if w == 0 || height == 0 || w * height > 24_000_000 { return .None }
+    if w * height * count > left { return .None }
+    left -= w * height * count
+    let planes: Vec<Vec<u8>> = []
+    for _ in 0..count { planes.push(Vec.filled(w * height, 0u8)) }
+    let across = up(h.x1 - h.tile_x, h.tile_w)
+    let down = up(h.y1 - h.tile_y, h.tile_h)
+    if across * down > 10_000 { return .None }
+    let budget: u64 = 400_000
+    for t in 0..across * down {
+        let held: Option<Tile> = x.1.get_cloned(t)
+        let .Some(tile) = held else { continue }
+        let tx0 = std.num.max<u64>(h.tile_x + (t % across) * h.tile_w, h.x0)
+        let ty0 = std.num.max<u64>(h.tile_y + (t / across) * h.tile_h, h.y0)
+        let tx1 = least(h.tile_x + (t % across + 1) * h.tile_w, h.x1)
+        let ty1 = least(h.tile_y + (t / across + 1) * h.tile_h, h.y1)
+        if tx1 <= tx0 || ty1 <= ty0 { continue }
+        let own = tile.header.clone()
+        if own.comps.len() != count { return .None }
+        let comps: Vec<Vec<Res>> = []
+        for c in 0..count {
+            let laid = layout(own, c, tx0, ty0, tx1, ty1, mut budget)
+            let .Some(l) = laid else { return .None }
+            comps.push(l.clone())
+        }
+        if !packets(own, mut comps, tile.data.view_of()) { return .None }
+        let values: Vec<Vec<f32>> = []
+        for c in 0..count { values.push(component(own, c, comps[c])) }
+        // The first three may be mixed into brightness and two colour differences.
+        if own.mixed && count >= 3 && values[0].len() == values[1].len() && values[0].len() == values[2].len() {
+            let reversible = own.coding[0].reversible
+            for i in 0..values[0].len() {
+                let a = values[0][i]
+                let b = values[1][i]
+                let c = values[2][i]
+                if reversible {
+                    let g = a - floor32((b + c) / 4.0)
+                    values[0][i] = c + g
+                    values[1][i] = g
+                    values[2][i] = b + g
+                } else {
+                    values[0][i] = a + 1.402 * c
+                    values[1][i] = a - 0.34413 * b - 0.71414 * c
+                    values[2][i] = a + 1.772 * b
+                }
+            }
+        }
+        // Into the picture; a component with fewer samples is stretched.
+        for c in 0..count {
+            let comp = own.comps[c]
+            let cx0 = up(tx0, comp.dx)
+            let cy0 = up(ty0, comp.dy)
+            let cw = up(tx1, comp.dx) - cx0
+            let ch = up(ty1, comp.dy) - cy0
+            if cw == 0 || ch == 0 || values[c].len() < cw * ch { continue }
+            for oy in up(ty0, fine_y)..up(ty1, fine_y) {
+                let y = oy * fine_y
+                let sy = if y / comp.dy > cy0 { least(y / comp.dy - cy0, ch - 1) } else { 0 }
+                for ox in up(tx0, fine_x)..up(tx1, fine_x) {
+                    let px = ox * fine_x
+                    let sx = if px / comp.dx > cx0 { least(px / comp.dx - cx0, cw - 1) } else { 0 }
+                    planes[c][(oy - top) * w + ox - first] = level(values[c][sy * cw + sx], comp)
+                }
+            }
+        }
+    }
+    let see: Option<u64> = found.2
+    if see is .None && (count == 2 || count == 4 && be(data, 0, 4) == 12) { see = .Some(count - 1) }
+    let parts = if see is .Some(_) { count - 1 } else { count }
+    let out = Raster { w, h: height, parts, samples: [], alpha: [] }
+    out.samples.reserve(w * height * parts)
+    for i in 0..w * height {
+        for c in 0..count {
+            if see is .Some(a) && a == c { continue }
+            out.samples.push(planes[c][i])
+        }
+    }
+    if see is .Some(a) && a < count { out.alpha = planes[a].clone() }
+    .Some(out)
+}

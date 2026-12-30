@@ -188,7 +188,7 @@ export function inOrder(all = S.frames) {
   return rows.flatMap(row => row.sort((a, b) => a.x - b.x))
 }
 
-/* ---- pages and frames as Rust says they are ---- */
+/* ---- pages and frames as the program says they are ---- */
 
 // White, or the colour somebody gave the page.
 function wear(colour) {
@@ -210,7 +210,7 @@ function dressFrame(f, i) {
   f.label.firstChild.textContent = f.name ?? ''
   if (!f.label.isConnected) names.append(f.label)
 }
-/** Takes over what Rust says the canvas is; what is there already stays there. */
+/** Takes over what the program says the canvas is; what is there already stays there. */
 export function show_(outline) {
   Object.assign(S, outline)
   const page = S.pages.find(p => p.id === S.page?.id)

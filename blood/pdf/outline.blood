@@ -1,0 +1,101 @@
+/// The outline of a letter, in thousandths of the size of its font.
+namespace design.pdf
+
+@derive(Copy)
+enum Cmd {
+    M(f64, f64)
+    L(f64, f64)
+    Q(f64, f64, f64, f64)
+    C(f64, f64, f64, f64, f64, f64)
+    Z
+}
+
+/// The most pieces one letter may have: more is no letter.
+const MAX_CMDS: u64 = 20_000
+
+/// A drawing in the making, with the point it is at.
+struct Pen {
+    out: Vec<Cmd>
+    x: f64
+    y: f64
+    open: bool
+}
+
+fn Pen.new() -> Pen {
+    Pen { out: [], x: 0.0, y: 0.0, open: false }
+}
+
+fn Pen.push(mut p: Pen, c: Cmd) {
+    if p.out.len() < MAX_CMDS { p.out.push(c) }
+}
+
+fn Pen.move_to(mut p: Pen, x: f64, y: f64) {
+    p.close()
+    p.x = x
+    p.y = y
+    p.push(.M(x, y))
+    p.open = true
+}
+
+fn Pen.begin(mut p: Pen) {
+    if !p.open {
+        p.push(.M(p.x, p.y))
+        p.open = true
+    }
+}
+
+fn Pen.line(mut p: Pen, dx: f64, dy: f64) {
+    p.begin()
+    p.x += dx
+    p.y += dy
+    p.push(.L(p.x, p.y))
+}
+
+/// A curve by steps: each handle and the end from the point before.
+fn Pen.curve(mut p: Pen, ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) {
+    p.begin()
+    let x1 = p.x + ax
+    let y1 = p.y + ay
+    let x2 = x1 + bx
+    let y2 = y1 + by
+    p.x = x2 + cx
+    p.y = y2 + cy
+    p.push(.C(x1, y1, x2, y2, p.x, p.y))
+}
+
+fn Pen.close(mut p: Pen) {
+    if p.open {
+        p.push(.Z)
+        p.open = false
+    }
+}
+
+/// The same outline through `m`.
+fn turned(cmds: Vec<Cmd>, m: Mat) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    for c in cmds {
+        out.push(match c {
+            .M(x, y) => {
+                let p = m.apply(x, y)
+                .M(p.0, p.1)
+            },
+            .L(x, y) => {
+                let p = m.apply(x, y)
+                .L(p.0, p.1)
+            },
+            .Q(a, b, x, y) => {
+                let h = m.apply(a, b)
+                let p = m.apply(x, y)
+                .Q(h.0, h.1, p.0, p.1)
+            },
+            .C(a, b, c, d, x, y) => {
+                let h = m.apply(a, b)
+                let i = m.apply(c, d)
+                let p = m.apply(x, y)
+                .C(h.0, h.1, i.0, i.1, p.0, p.1)
+            },
+            .Z => .Z,
+        })
+    }
+    out
+}

@@ -1,0 +1,348 @@
+/// Writes a damaged or locked file again as a plain one: every object that can be found, and a new table of them.
+namespace design.pdf
+
+/// Where an object stands.
+@derive(Copy)
+struct Place {
+    num: u64
+    gen: u64
+    /// Where its body begins, after `obj`.
+    at: u64
+}
+
+const MOST_OBJECTS: u64 = 400_000
+
+fn digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// The object whose `obj` stands at `i`: its numbers, read backwards from there.
+fn header(d: [u8], i: u64) -> Option<Place> {
+    if i + 3 > d.len() || d[i] != 'o' || d[i + 1] != 'b' || d[i + 2] != 'j' { return .None }
+    if i + 3 < d.len() && is_regular(d[i + 3]) { return .None }
+    let p = i
+    let numbers: Vec<u64> = []
+    for _ in 0..2 {
+        let spaces: u64 = 0
+        while p > 0 && is_space(d[p - 1]) {
+            p -= 1
+            spaces += 1
+        }
+        if spaces == 0 { return .None }
+        let value: u64 = 0
+        let place: u64 = 1
+        let n: u64 = 0
+        while p > 0 && digit(d[p - 1]) {
+            p -= 1
+            value += (d[p] - '0').to_u64() * place
+            place *= 10
+            n += 1
+            if n > 10 { return .None }
+        }
+        if n == 0 { return .None }
+        numbers.push(value)
+    }
+    if numbers[1] > MOST_OBJECTS || numbers[0] > 65535 { return .None }
+    .Some(Place { num: numbers[1], gen: numbers[0], at: i + 3 })
+}
+
+/// A piece of an object's text.
+@derive(Copy)
+struct Piece {
+    kind: u64
+    from: u64
+    to: u64
+}
+
+const P_OTHER: u64 = 0
+const P_STRING: u64 = 1
+const P_NAME: u64 = 2
+const P_OPEN: u64 = 3
+const P_CLOSE: u64 = 4
+const P_NUMBER: u64 = 5
+
+struct Body {
+    pieces: Vec<Piece>
+    /// The dictionary, when the object is one.
+    dict: Val
+    /// Where the bytes of its stream lie.
+    stream: Option<(u64, u64)>
+    end: u64
+}
+
+/// Reads one object's body, from after `obj` to after `endobj` or its stream.
+fn body(d: [u8], at: u64, lengths: Map<u64, u64>) -> Body {
+    let out = Body { pieces: [], dict: .Null, stream: .None, end: at }
+    let s = Scan { at }
+    let depth: u64 = 0
+    loop {
+        s.space(d)
+        let from = s.at
+        let token = s.token(d)
+        if out.pieces.len() > 400_000 { break }
+        let kind: u64 = P_OTHER
+        match token {
+            .Eof => break,
+            .Val(v) => {
+                if v is .Str(_) { kind = P_STRING }
+                if v is .Name(_) { kind = P_NAME }
+                if v is .Num(_) { kind = P_NUMBER }
+            },
+            .DictOpen => {
+                kind = P_OPEN
+                if depth == 0 && out.pieces.len() == 0 {
+                    let again = Scan { at: from + 2 }
+                    out.dict = again.dict(d, 0)
+                }
+                depth += 1
+            },
+            .DictClose => {
+                kind = P_CLOSE
+                depth -= least(depth, 1)
+            },
+            .Op(o) => {
+                if o == "endobj" { break }
+                if o == "stream" {
+                    let start = s.at
+                    if start < d.len() && d[start] == '\r' { start += 1 }
+                    if start < d.len() && d[start] == '\n' { start += 1 }
+                    let length = stream_length(d, start, out, lengths)
+                    out.stream = .Some((start, length))
+                    s.at = start + length
+                    break
+                }
+                // An object that was never closed runs into the next one.
+                if o == "obj" { break }
+            },
+            _ => (),
+        }
+        out.pieces.push(Piece { kind, from, to: s.at })
+    }
+    out.end = s.at
+    out
+}
+
+/// `/Length`, when it is right; else up to the next `endstream`.
+fn stream_length(d: [u8], start: u64, object: Body, lengths: Map<u64, u64>) -> u64 {
+    let written = object.dict.number("Length", -1.0)
+    let value: Option<u64> = .None
+    if written >= 0.0 { value = .Some(written.to_u64()) }
+    // `12 0 R` reads as 12 above; the piece after the number tells.
+    for i in 0..object.pieces.len() {
+        let p = object.pieces[i]
+        if p.kind == P_NAME && is_word(d, p, "/Length") && i + 3 < object.pieces.len() && is_word(d, object.pieces[i + 3], "R") {
+            value = lengths.get_cloned(written.to_u64())
+        }
+    }
+    if value is .Some(n) && start <= d.len() && n <= d.len() - start {
+        let after = start + n
+        while after < d.len() && is_space(d[after]) && after < start + n + 4 { after += 1 }
+        if after + 9 <= d.len() && std.bytes.eq(d[after..after + 9], std.bytes.of_str("endstream")) { return n }
+    }
+    let found = find(d, start, "endstream")
+    let end = found ?? d.len()
+    if end > start && d[end - 1] == '\n' { end -= 1 }
+    if end > start && d[end - 1] == '\r' { end -= 1 }
+    end - start
+}
+
+fn is_word(d: [u8], p: Piece, word: str) -> bool {
+    p.to - p.from == word.len() && std.bytes.eq(d[p.from..p.to], std.bytes.of_str(word))
+}
+
+fn hex_out(mut out: Vec<u8>, data: Vec<u8>) {
+    let digits = "0123456789abcdef"
+    out.push('<')
+    for i in 0..data.len() {
+        out.push(digits.byte((data[i] / 16).to_u64()))
+        out.push(digits.byte((data[i] % 16).to_u64()))
+    }
+    out.push('>')
+}
+
+/// The object written again: strings and stream unlocked, the stream's length as it now is.
+fn write_object(d: [u8], place: Place, object: Body, lock: Option<Crypt>, mut out: Vec<u8>) {
+    say_bytes(mut out, "${place.num} ${place.gen} obj\n")
+    let data: Option<Vec<u8>> = .None
+    if object.stream is .Some(s) {
+        let raw: view [u8] = d[s.0..s.0 + s.1]
+        let kind = name_in(object.dict, "Type")
+        if lock is .Some(c) && kind != "XRef" && !(kind == "Metadata" && !c.metadata) {
+            data = .Some(c.plain(place.num, place.gen, raw, c.streams))
+        } else {
+            data = .Some(raw.to_vec())
+        }
+    }
+    let skip_to: u64 = 0
+    let depth: u64 = 0
+    for i in 0..object.pieces.len() {
+        let p = object.pieces[i]
+        if p.kind == P_OPEN { depth += 1 }
+        if p.kind == P_CLOSE { depth -= least(depth, 1) }
+        if i < skip_to { continue }
+        if p.kind == P_NAME && depth == 1 && data is .Some(bytes) && is_word(d, p, "/Length") {
+            say_bytes(mut out, " /Length ${bytes.len()} ")
+            skip_to = i + 2
+            if i + 3 < object.pieces.len() && is_word(d, object.pieces[i + 3], "R") { skip_to = i + 4 }
+            continue
+        }
+        if p.kind == P_STRING && lock is .Some(c) && c.strings != 0 {
+            let s = Scan { at: p.from }
+            if s.token(d) is .Val(v) && v is .Str(text) { hex_out(mut out, c.plain(place.num, place.gen, text.view_of(), c.strings)) }
+        } else {
+            for k in p.from..p.to { out.push(d[k]) }
+        }
+        out.push(' ')
+    }
+    if data is .Some(bytes) {
+        say_bytes(mut out, "\nstream\n")
+        for i in 0..bytes.len() { out.push(bytes[i]) }
+        say_bytes(mut out, "\nendstream")
+    }
+    say_bytes(mut out, "\nendobj\n")
+}
+
+fn say_bytes(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+/// What the newest trailer names.
+struct Ending {
+    root: Option<u64>
+    lock: Val
+    lock_at: u64
+    id: Vec<u8>
+}
+
+fn Ending.take(mut e: Ending, dict: Val) {
+    if dict.entry("Root") is .Some(.Num(n)) { e.root = .Some(n.to_u64()) }
+    if dict.entry("Encrypt") is .Some(x) {
+        match x {
+            .Num(n) => e.lock_at = n.to_u64(),
+            _ => e.lock = x.to_owned(),
+        }
+    }
+    if dict.entry("ID") is .Some(.Arr(items)) && items.len() > 0 {
+        if items[0] is .Str(s) { e.id = s.clone() }
+    }
+}
+
+/// The file written anew; `.None` when there is nothing to make of it, or it needs a password.
+fn rebuild(d: [u8]) -> Option<Vec<u8>> {
+    let places: Vec<Place> = []
+    let ending = Ending { root: .None, lock: .Null, lock_at: 0, id: [] }
+    let lengths: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    while i + 3 <= d.len() {
+        if d[i] == 'o' {
+            let found = header(d, i)
+            if found is .Some(p) && places.len() < MOST_OBJECTS {
+                places.push(p)
+                // A number by itself may be the length of a stream written before it.
+                let s = Scan { at: p.at }
+                if s.token(d) is .Val(v) && v is .Num(n) && s.token(d) is .Op(o) && o == "endobj" { lengths.insert(p.num, n.to_u64()) }
+            }
+        }
+        i += 1
+    }
+    if places.len() == 0 { return .None }
+    // Each object's last definition; what lies inside a stream is not an object.
+    let latest: Map<u64, u64> = Map.new()
+    let bodies: Vec<Body> = []
+    let kept: Vec<Place> = []
+    let done: u64 = 0
+    for p in places {
+        if p.at < done { continue }
+        let object = body(d, p.at, lengths)
+        done = object.end
+        latest.insert(p.num, kept.len())
+        if name_in(object.dict, "Type") == "XRef" { ending.take(object.dict) }
+        kept.push(p)
+        bodies.push(object)
+    }
+    let from: u64 = 0
+    while from < d.len() {
+        let found = find(d, from, "trailer")
+        let .Some(t) = found else { break }
+        let s = Scan { at: t + 7 }
+        if s.token(d) is .DictOpen {
+            let dict = s.dict(d, 0)
+            ending.take(dict)
+        }
+        from = t + 7
+    }
+    let lock: Option<Crypt> = .None
+    let locked_by: u64 = 0
+    if ending.lock_at != 0 {
+        let at: Option<u64> = latest.get_cloned(ending.lock_at)
+        let .Some(k) = at else { return .None }
+        locked_by = ending.lock_at
+        ending.lock = bodies[k].dict.clone()
+    }
+    if !(ending.lock is .Null) {
+        let opened = Crypt.open(ending.lock, ending.id.view_of())
+        let .Some(c) = opened else { return .None }
+        lock = .Some(c.clone())
+    }
+    let out: Vec<u8> = []
+    say_bytes(mut out, "%PDF-1.7\n")
+    let size: u64 = 1
+    // What each number is: (kind, offset or stream, generation or place in it).
+    let table: Map<u64, (u64, u64, u64)> = Map.new()
+    let packed: Vec<u64> = []
+    for k in 0..kept.len() {
+        let p = kept[k]
+        let last: Option<u64> = latest.get_cloned(p.num)
+        if (last ?? k) != k || p.num == 0 || p.num == locked_by { continue }
+        if name_in(bodies[k].dict, "Type") == "XRef" { continue }
+        if ending.root is .None && name_in(bodies[k].dict, "Type") == "Catalog" { ending.root = .Some(p.num) }
+        table.insert(p.num, (1, out.len(), p.gen))
+        if name_in(bodies[k].dict, "Type") == "ObjStm" { packed.push(k) }
+        if p.num >= size { size = p.num + 1 }
+        write_object(d, p, bodies[k], lock, mut out)
+        if out.len() > 300_000_000 { return .None }
+    }
+    // The objects that lie packed inside streams.
+    for k in packed {
+        let object: view Body = bodies[k]
+        let .Some(where) = object.stream else { continue }
+        let raw = d[where.0..where.0 + where.1].to_vec()
+        if lock is .Some(c) { raw = c.plain(kept[k].num, kept[k].gen, raw.view_of(), c.streams) }
+        let filter = name_in(object.dict, "Filter")
+        if filter == "FlateDecode" {
+            let got = inflate(raw.view_of(), MAX_STREAM)
+            let .Some(plain) = got else { continue }
+            raw = plain.clone()
+        } else if filter != "" {
+            continue
+        }
+        let count = object.dict.number("N", 0.0).to_u64()
+        let s = Scan { at: 0 }
+        for slot in 0..least(count, 100_000) {
+            let num: u64 = match s.token(raw.view_of()) {
+                .Val(.Num(v)) => v.to_u64(),
+                _ => break,
+            }
+            let _ = s.token(raw.view_of())
+            if num == 0 || num > MOST_OBJECTS { continue }
+            // A later definition of its own wins over the packed one.
+            let own: Option<u64> = latest.get_cloned(num)
+            if own is .Some(o) && kept[o].at > kept[k].at { continue }
+            table.insert(num, (2, kept[k].num, slot))
+            if num >= size { size = num + 1 }
+        }
+    }
+    let .Some(root) = ending.root else { return .None }
+    let generation: u64 = 0
+    if table.get_cloned(root) is .Some(entry) && entry.0 == 1 { generation = entry.2 }
+    let xref = out.len()
+    say_bytes(mut out, "$size 0 obj\n<< /Type /XRef /Size ${size + 1} /W [1 4 2] /Root $root $generation R /Length ${(size + 1) * 7} >>\nstream\n")
+    for n in 0..size + 1 {
+        let entry: (u64, u64, u64) = if n == size { (1, xref, 0) } else { table.get_cloned(n) ?? (0, 0, 65535) }
+        out.push(entry.0.to_u8())
+        push_word(mut out, entry.1, 4)
+        push_word(mut out, entry.2, 2)
+    }
+    say_bytes(mut out, "\nendstream\nendobj\nstartxref\n$xref\n%%EOF\n")
+    .Some(out)
+}

@@ -1,0 +1,272 @@
+/// A piece of HTML or CSS that is not in the tree yet.
+namespace design.canvas
+
+pub struct Node {
+    pub kind: str
+    pub keys: Vec<str>
+    pub vals: Vec<std.json.Value>
+    pub kids: Vec<Node>
+    /// The part it says it was (`data-o`).
+    pub id: Option<Id>
+}
+
+pub fn Node.new(kind: str) -> Node {
+    Node { kind: kind.clone(), keys: [], vals: [], kids: [], id: .None }
+}
+
+pub fn Node.get(n: Node, key: str) -> Option<view std.json.Value> {
+    for i in 0..n.keys.len() {
+        if n.keys[i] == key { return .Some(n.vals[i]) }
+    }
+    .None
+}
+
+pub fn Node.text(n: Node, key: str) -> Option<str> {
+    let found = n.get(key)
+    let .Some(v) = found else { return .None }
+    v.as_str()
+}
+
+pub fn Node.put(mut n: Node, key: str, move value: std.json.Value) {
+    for i in 0..n.keys.len() {
+        if n.keys[i] == key {
+            n.vals[i] = value
+            return
+        }
+    }
+    n.keys.push(key.clone())
+    n.vals.push(value)
+}
+
+pub fn Node.is_text(n: Node) -> bool {
+    n.kind.starts_with("#") && n.kind != "#use"
+}
+
+/// Whether two say the same.
+pub fn Node.same(a: Node, b: Node) -> bool {
+    if a.kind != b.kind || a.id != b.id || a.keys.len() != b.keys.len() || a.kids.len() != b.kids.len() { return false }
+    for i in 0..a.keys.len() {
+        let other = b.get(a.keys[i])
+        let .Some(v) = other else { return false }
+        if a.vals[i] != v { return false }
+    }
+    for i in 0..a.kids.len() {
+        if !a.kids[i].same(b.kids[i]) { return false }
+    }
+    true
+}
+
+/// "a: b; c: url(x;y)" in its declarations.
+pub fn declarations(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let depth: i64 = 0
+    let quote: u8 = 0
+    let start: u64 = 0
+    for i in 0..s.len() + 1 {
+        let c: u8 = if i < s.len() { s.byte(i) } else { ';' }
+        let last = i == s.len()
+        if quote != 0 && !last {
+            if c == quote { quote = 0 }
+        } else if (c == '"' || c == '\'') && !last {
+            quote = c
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+        } else if last || (c == ';' && depth == 0) {
+            let one = s[start..i].clone()
+            let found: Option<u64> = try one.find(":")
+            if found is .Some(at) { out.push((one[..at].trim().clone(), one[at + 1..].trim().clone())) }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// A style sheet in its rules: what stands before "{", and what stands inside; none for a line like "@import x;".
+pub fn rules(css: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let n = css.len()
+    let depth: i64 = 0
+    let round: i64 = 0
+    let start: u64 = 0
+    let open: u64 = 0
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = css.byte(i)
+        if c == '\\' {
+            i += 1
+        } else if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '/' && i + 1 < n && css.byte(i + 1) == '*' {
+            let found: Option<u64> = try css.find_from("*/", i + 2)
+            let end = if found is .Some(e) { e + 2 } else { n }
+            if depth == 0 && blank(css[start..i].clone()) {
+                out.push((css[i..end].clone(), .None))
+                start = end
+            }
+            i = end
+            continue
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' {
+            round += 1
+        } else if c == ')' {
+            round -= 1
+        } else if round > 0 {
+        } else if c == '{' {
+            if depth == 0 { open = i }
+            depth += 1
+        } else if c == '}' {
+            depth -= 1
+            if depth == 0 {
+                out.push((css[start..open].trim().clone(), .Some(css[open + 1..i].clone())))
+                start = i + 1
+            }
+        } else if c == ';' && depth == 0 {
+            out.push((css[start..i + 1].trim().clone(), .None))
+            start = i + 1
+        }
+        i += 1
+    }
+    let from = std.num.min<u64>(start, n)
+    let rest = css[from..].trim().clone()
+    if !rest.is_empty() { out.push((rest, .None)) }
+    out
+}
+
+/// One style property of a node. The same property twice (an older browser's fallback) stays twice.
+priv fn declare(mut n: Node, prop: str, value: str) {
+    let place: i64 = 0
+    for v in n.vals {
+        if v is .List(_) { place += 1 }
+    }
+    let key = "$$"
+    key.push(prop)
+    let k: u64 = 2
+    while n.get(key) is .Some(_) {
+        key = "$$"
+        key.push(prop)
+        key.push("~")
+        key.push_u64(k)
+        k += 1
+    }
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(std.json.Value.from_i64(place))
+    items.push(.Str(value.clone()))
+    n.put(key, .List { items })
+}
+
+priv fn rule(text: str) -> Node {
+    let n = Node.new("#rule")
+    n.put("t", .Str(text.clone()))
+    n
+}
+
+/// A style sheet, or the inside of a rule. Declarations stand before the rules inside it.
+pub fn sheet(css: str) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for one in rules(css) {
+        let node = rule(one.0)
+        if one.1 is .Some(inside) {
+            // "a:b;c:d" are declarations, "x{…}" rules: the last ";" before a "{" is the border.
+            for part in rules(inside) {
+                match part.1 {
+                    .None => {
+                        if part.0.starts_with("/*") {
+                            node.kids.push(rule(part.0))
+                        } else {
+                            for d in declarations(part.0) { declare(mut node, d.0, d.1) }
+                        }
+                    },
+                    .Some(body) => {
+                        let again = part.0.clone()
+                        again.push("{")
+                        again.push(body)
+                        again.push("}")
+                        node.kids.append_move(sheet(again))
+                    },
+                }
+            }
+        }
+        out.push(move node)
+    }
+    out
+}
+
+priv fn node_of(dom: Dom, i: u64) -> Node {
+    match dom.nodes[i].sort {
+        .Text => {
+            let n = Node.new("#text")
+            n.put("t", .Str(dom.nodes[i].text.clone()))
+            n
+        },
+        .Comment => {
+            let n = Node.new("#comment")
+            n.put("t", .Str(dom.nodes[i].text.clone()))
+            n
+        },
+        .Doctype => {
+            let n = Node.new("#doctype")
+            n.put("t", .Str(dom.nodes[i].name.clone()))
+            n
+        },
+        .Element => element(dom, i),
+    }
+}
+
+priv fn element(dom: Dom, i: u64) -> Node {
+    let out = Node.new(dom.nodes[i].name)
+    for a in dom.nodes[i].attrs {
+        if a.0 == "style" {
+            for d in declarations(a.1) { declare(mut out, d.0, d.1) }
+        } else if a.0 == "data-o" {
+            out.id = Id.parse(a.1)
+        } else {
+            let key = "@"
+            key.push(a.0)
+            out.put(key, .Str(a.1.clone()))
+        }
+    }
+    for c in dom.nodes[i].kids {
+        if out.kind == "style" && dom.nodes[c].sort == Sort.Text {
+            out.kids.append_move(sheet(dom.nodes[c].text))
+        } else {
+            out.kids.push(node_of(dom, c))
+        }
+    }
+    // A copy of a component comes back as it went out: only which copy it is counts.
+    let main = out.text("@data-o-copy")
+    let .Some(of) = main else { return out }
+    let copy = Node.new("#use")
+    copy.id = out.id
+    out.id = .None
+    copy.put("of", .Str(of.clone()))
+    let plain = Node.new(out.kind)
+    for k in 0..out.keys.len() {
+        if out.keys[k] == "@data-o-copy" { continue }
+        plain.put(out.keys[k], out.vals[k].clone())
+        if out.keys[k] == "$$left" || out.keys[k] == "$$top" || out.keys[k] == "$$position" { copy.put(out.keys[k], out.vals[k].clone()) }
+    }
+    plain.kids = std.mem.replace(mut out.kids, [])
+    copy.kids.push(move plain)
+    copy
+}
+
+priv fn nodes_in(dom: Dom, parent: u64) -> Vec<Node> {
+    [node_of(dom, c) for c in dom.nodes[parent].kids]
+}
+
+/// A whole page of HTML.
+pub fn parse(html: str) -> Vec<Node> {
+    let dom = read_document(html)
+    nodes_in(dom, 0)
+}
+
+/// A piece of HTML as it would stand in an element of this kind.
+pub fn piece(html: str, inside: str) -> Vec<Node> {
+    if inside == "style" { return sheet(html) }
+    let got = read_fragment(html, inside)
+    nodes_in(got.0, got.1)
+}

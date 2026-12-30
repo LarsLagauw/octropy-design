@@ -1,0 +1,446 @@
+/// The Mac: AppKit and WKWebView. Everything runs on the main thread. What the system wants to say is put in a list, and the
+/// program is called to take it (mac_said.blood), so that nothing of the program runs from inside a call of its own.
+namespace design.host
+
+@derive(Copy)
+priv struct Shown { window: Obj, view: Obj }
+
+/// What the layer keeps between calls, in a box that only the main thread opens.
+priv struct Queue {
+    events: Vec<Event>
+    /// The program has been called and has not yet taken what waits.
+    posted: bool
+    app: u64
+    trying: bool
+    /// The one object the system calls back on.
+    delegate: Obj
+    main: Option<Shown>
+    player: Option<Shown>
+    studio: Option<Shown>
+    /// Requests that wait for their answer: the task of the system and the address it asked for.
+    tasks: Map<u64, (Obj, Obj)>
+    next: u64
+    /// The dispatch source and its box for each file number that is watched, keyed by number * 2 + write.
+    watched: Map<u64, (Obj, u64)>
+}
+
+/// The list of events, to make `Mac` with.
+pub fn open_queue() -> u64 {
+    std.hot.box_new(Queue { events: [], posted: false, app: 0, trying: false, delegate: none(), main: .None, player: .None, studio: .None, tasks: Map.new(), next: 0, watched: Map.new() })
+}
+
+priv fn none() -> Obj { Obj { raw: 0 } }
+
+/// Everything a program on the Mac gives `Mac`.
+pub layer MacSystem = { Cocoa, Rt, Gcd, Imps, Called, objc.BlockSys, objc.DarwinBlockRuntime }
+
+priv fn shown(h: u64, view: View) -> Option<Shown> {
+    std.hot.with_box<Queue, Option<Shown>>(h) { q =>
+        match view {
+            .Main => q.main
+            .Player => q.player
+            .Studio => q.studio
+        }
+    }
+}
+
+priv fn keep_shown(h: u64, view: View, at: Option<Shown>) {
+    std.hot.with_box_mut<Queue, ()>(h) { q =>
+        match view {
+            .Main => q.main = at
+            .Player => q.player = at
+            .Studio => q.studio = at
+        }
+    }
+}
+
+priv fn delegate_of(h: u64) -> Obj { std.hot.with_box<Queue, Obj>(h) { q => q.delegate } }
+priv fn trying(h: u64) -> bool { std.hot.with_box<Queue, bool>(h) { q => q.trying } }
+
+/// Puts an event in the list and calls the program, once, until it takes the list.
+priv fn push(h: u64, move e: Event) needs { Gcd } {
+    let q = std.hot.box_take<Queue>(h)
+    q.events.push(move e)
+    let call = !q.posted
+    q.posted = true
+    std.hot.box_put<Queue>(h, move q)
+    if call { Gcd.async_f(Gcd.main_queue(), h, Gcd.pump()) }
+}
+
+// ---- words and numbers of the system ----
+
+priv fn ns(s: str) -> Obj needs { Cocoa } {
+    let made = Cocoa.init_bytes(Cocoa.alloc(Cocoa.NSString()), s, 4)
+    let .Some(v) = made else { return Cocoa.autorelease(Cocoa.init(Cocoa.alloc(Cocoa.NSString()))) }
+    Cocoa.autorelease(v)
+}
+
+priv fn text(o: Obj) -> str needs { Cocoa } {
+    Cocoa.utf8(o) ?? ""
+}
+
+priv fn text_of(o: Option<Obj>) -> str needs { Cocoa } {
+    let .Some(v) = o else { return "" }
+    text(v)
+}
+
+priv fn bytes_of(d: Obj) -> Vec<u8> needs { Cocoa } {
+    let n = Cocoa.length(d)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { Cocoa.get_bytes(d, mut out.items.slice_mut(0, n)) }
+    out
+}
+
+priv fn yes_no(v: bool) -> Obj needs { Cocoa } { Cocoa.number_bool(Cocoa.NSNumber(), v) }
+
+priv fn app() -> Obj needs { Cocoa } { Cocoa.shared(Cocoa.NSApplication()) }
+
+// ---- the application ----
+
+priv fn sel(name: str) -> Obj needs { Rt, std.mem.Arena } {
+    Rt.sel(c_of(name))
+}
+
+/// Where each object keeps the number of the list of events.
+priv fn key() -> Obj needs { Rt } { Rt.sel(c"octropyDesignList") }
+
+priv fn mark(o: Obj, h: u64) needs { Rt, Cocoa } {
+    Rt.associate(o, key(), Cocoa.number_u64(Cocoa.NSNumber(), h), 1)
+}
+
+/// The list of events of an object of ours.
+priv fn list_of(o: Obj) -> Option<u64> needs { Rt, Cocoa } {
+    let .Some(n) = Rt.associated(o, key()) else { return .None }
+    .Some(Cocoa.u64_of(n))
+}
+
+/// The classes of ours, made once: the object the system calls back on, the content of the canvas window, and its webview.
+priv fn classes() needs { Rt, Imps, std.mem.Arena } {
+    let plain = Rt.class(c"NSObject") ?? return
+    let host = Rt.new_class(plain, c"OctropyDesignHost", 0) ?? return
+    let _ = Rt.add_method(host, sel("webView:startURLSchemeTask:"), Imps.start_task().raw(), c"v@:@@")
+    let _ = Rt.add_method(host, sel("webView:stopURLSchemeTask:"), Imps.stop_task().raw(), c"v@:@@")
+    let _ = Rt.add_method(host, sel("userContentController:didReceiveScriptMessage:"), Imps.message().raw(), c"v@:@@")
+    let _ = Rt.add_method(host, sel("webView:didFinishNavigation:"), Imps.loaded().raw(), c"v@:@@")
+    let _ = Rt.add_method(host, sel("webView:decidePolicyForNavigationAction:decisionHandler:"), Imps.policy().raw(), c"v@:@@@?")
+    let _ = Rt.add_method(host, sel("webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"), Imps.upload().raw(), c"v@:@@@@?")
+    let _ = Rt.add_method(host, sel("windowShouldClose:"), Imps.should_close().raw(), c"B@:@")
+    let _ = Rt.add_method(host, sel("applicationDidFinishLaunching:"), Imps.launched().raw(), c"v@:@")
+    let _ = Rt.add_method(host, sel("application:openURLs:"), Imps.open_urls().raw(), c"v@:@@")
+    let _ = Rt.add_method(host, sel("menuPicked:"), Imps.menu().raw(), c"v@:@")
+    let _ = Rt.add_method(host, sel("showAbout:"), Imps.about().raw(), c"v@:@")
+    Rt.register_class(host)
+    let view = Rt.class(c"NSView") ?? return
+    let content = Rt.new_class(view, c"OctropyDesignContent", 0) ?? return
+    let _ = Rt.add_method(content, sel("drawRect:"), Imps.draw().raw(), c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+    let _ = Rt.add_method(content, sel("keyDown:"), Imps.key().raw(), c"v@:@")
+    Rt.register_class(content)
+    let web = Rt.class(c"WKWebView") ?? return
+    let canvas = Rt.new_class(web, c"OctropyDesignCanvas", 0) ?? return
+    let _ = Rt.add_method(canvas, sel("acceptsFirstMouse:"), Imps.first_mouse().raw(), c"B@:@")
+    Rt.register_class(canvas)
+}
+
+priv fn begin(h: u64, is_trying: bool) needs { Cocoa, Rt, Imps, std.mem.Arena } {
+    let pool = Rt.pool_push()
+    let a = app()
+    // A test stays out of the dock and never takes the keyboard.
+    let _ = Cocoa.set_policy(a, if is_trying { 1 } else { 0 })
+    classes()
+    let cls = Rt.class(c"OctropyDesignHost") ?? return
+    let delegate = Cocoa.make(cls)
+    mark(delegate, h)
+    Cocoa.set_delegate(a, .Some(delegate))
+    std.hot.with_box_mut<Queue, ()>(h) { q =>
+        q.trying = is_trying
+        q.delegate = delegate
+    }
+    Rt.pool_pop(pool)
+}
+
+priv fn run(h: u64, the_app: u64) needs { Cocoa } {
+    std.hot.with_box_mut<Queue, ()>(h) { q => q.app = the_app }
+    Cocoa.run(app())
+}
+
+priv fn take(h: u64) -> Vec<Event> {
+    std.hot.with_box_mut<Queue, Vec<Event>>(h) { q =>
+        q.posted = false
+        std.mem.take(mut q.events)
+    }
+}
+
+// ---- windows ----
+
+priv fn rect(x: f64, y: f64, w: f64, height: f64) -> objc.CgRect { objc.CgRect.new(x, y, w, height) }
+
+/// `--paper` in app.css: what a window shows before its page is there, and the bar at the top.
+priv fn paper(dark: bool) -> Obj needs { Cocoa } {
+    let v = if dark { 14.0 / 255.0 } else { 1.0 }
+    Cocoa.color(Cocoa.NSColor(), v, v, v, 1.0)
+}
+
+priv fn appearance(dark: Option<bool>) -> Option<Obj> needs { Cocoa } {
+    let .Some(d) = dark else { return .None }
+    Cocoa.appearance_named(Cocoa.NSAppearance(), ns(if d { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }))
+}
+
+/// A window as all of ours are: white, its bar too.
+priv fn window(h: u64, name: str, w: f64, height: f64, extra_mask: u64) -> Obj needs { Cocoa } {
+    // Titled, closable, can be made small, can be sized.
+    let mask: u64 = 15 | extra_mask
+    let made = Cocoa.init_window(Cocoa.alloc(Cocoa.NSWindow()), move rect(0.0, 0.0, w, height), mask, 2, false)
+    Cocoa.set_released_when_closed(made, false)
+    Cocoa.set_title(made, ns(name))
+    Cocoa.set_accepts_moves(made, true)
+    Cocoa.set_titlebar_transparent(made, true)
+    Cocoa.set_title_visibility(made, 1)
+    Cocoa.set_separator(made, 1)
+    if trying(h) { Cocoa.set_level(made, -1) }
+    Cocoa.center(made)
+    Cocoa.set_background(made, paper(false))
+    Cocoa.set_delegate(made, .Some(delegate_of(h)))
+    made
+}
+
+priv fn show(h: u64, w: Obj) needs { Cocoa } {
+    if trying(h) { Cocoa.order_front(w, .None) } else { Cocoa.key_and_front(w, .None) }
+}
+
+priv fn open_main(h: u64, name: str, url: str) needs { Cocoa, Rt, std.mem.Arena } {
+    let pool = Rt.pool_push()
+    Cocoa.set_appearance(app(), appearance(.Some(false)))
+    // On a screen with less room it takes the whole of it, or its foot would lie behind the bar of the system.
+    let screen = Cocoa.frame(Cocoa.at(Cocoa.screens(Cocoa.NSScreen()), 0))
+    let small = screen.size.width < 1440.0 || screen.size.height < 960.0
+    let w = if small { screen.size.width * 0.8 } else { 1440.0 }
+    let height = if small { screen.size.height * 0.8 } else { 900.0 }
+    // The page draws the bar at the top itself, in the colour of the canvas: the content fills the whole window.
+    let win = window(h, name, w, height, 1 << 15)
+    Cocoa.set_min_size(win, move objc.CgSize.new(640.0, 400.0))
+    let content_class = Rt.class(c"OctropyDesignContent") ?? return
+    let content = Cocoa.init_frame(Cocoa.alloc(content_class), move rect(0.0, 0.0, w, height))
+    Cocoa.set_content_view(win, content)
+    Cocoa.release(content)
+    let view = webview(h, .Main, Cocoa.bounds(content))
+    Cocoa.set_autoresizing(view, 18)
+    Cocoa.add_subview(content, view)
+    keep_shown(h, .Main, .Some(Shown { window: win, view: view }))
+    lights(win)
+    show(h, win)
+    if small { Cocoa.zoom(win, .None) }
+    if !trying(h) { let _ = Cocoa.first_responder(win, view) }
+    go(view, url)
+    // The system gives a covered window no pictures to draw. Good, except for a test, which always runs in one.
+    if trying(h) {
+        Cocoa.set_occlusion(view, false)
+        Cocoa.set_hidden(view, true)
+        Cocoa.set_hidden(view, false)
+    }
+    Rt.pool_pop(pool)
+}
+
+/// Where the Mac draws its three lights: in the middle of the bar, which is 40 high.
+priv fn lights(w: Obj) needs { Cocoa } {
+    let .Some(close) = Cocoa.window_button(w, 0) else { return }
+    let .Some(small) = Cocoa.window_button(w, 1) else { return }
+    let .Some(zoom) = Cocoa.window_button(w, 2) else { return }
+    let .Some(holder) = Cocoa.superview(close) else { return }
+    let .Some(bar) = Cocoa.superview(holder) else { return }
+    let first = Cocoa.frame(close)
+    let high = first.size.height + 22.0
+    let at = Cocoa.frame(bar)
+    let top = Cocoa.frame(w).size.height - high
+    Cocoa.set_frame(bar, move rect(at.origin.x, top, at.size.width, high))
+    let apart = Cocoa.frame(small).origin.x - first.origin.x
+    let buttons: [Obj; 3] = [close, small, zoom]
+    for i in 0..3 {
+        let b = buttons[i]
+        let now = Cocoa.frame(b)
+        Cocoa.set_origin(b, move objc.CgPoint.new(14.0 + i.to_f64() * apart, now.origin.y))
+    }
+}
+
+priv fn open_player(h: u64, name: str, url: str) needs { Cocoa, Rt, std.mem.Arena } {
+    let pool = Rt.pool_push()
+    match shown(h, .Player) {
+        .Some(p) => {
+            go(p.view, url)
+            Cocoa.key_and_front(p.window, .None)
+            if !trying(h) { Cocoa.activate(app(), true) }
+        }
+        .None => {
+            let win = window(h, name, 1200.0, 860.0, 0)
+            Cocoa.set_appearance(win, appearance(.Some(false)))
+            let view = webview(h, .Player, rect(0.0, 0.0, 1200.0, 860.0))
+            Cocoa.set_content_view(win, view)
+            keep_shown(h, .Player, .Some(Shown { window: win, view: view }))
+            show(h, win)
+            if !trying(h) { let _ = Cocoa.first_responder(win, view) }
+            go(view, url)
+        }
+    }
+    Rt.pool_pop(pool)
+}
+
+priv fn open_studio(h: u64) needs { Cocoa, Rt, std.mem.Arena } {
+    if shown(h, .Studio).is_some() { return }
+    let pool = Rt.pool_push()
+    // Never shown: nobody sees it draw.
+    let win = Cocoa.init_window(Cocoa.alloc(Cocoa.NSWindow()), move rect(0.0, 0.0, 800.0, 600.0), 12, 2, false)
+    Cocoa.set_released_when_closed(win, false)
+    let view = webview(h, .Studio, rect(0.0, 0.0, 800.0, 600.0))
+    Cocoa.add_subview(Cocoa.content_view(win), view)
+    keep_shown(h, .Studio, .Some(Shown { window: win, view: view }))
+    Rt.pool_pop(pool)
+}
+
+priv fn close(h: u64, view: View) needs { Cocoa, Rt } {
+    let .Some(it) = shown(h, view) else { return }
+    keep_shown(h, view, .None)
+    let pool = Rt.pool_push()
+    Cocoa.set_navigation(it.view, .None)
+    Cocoa.set_ui(it.view, .None)
+    Cocoa.set_delegate(it.window, .None)
+    Cocoa.close_window(it.window)
+    Cocoa.release(it.view)
+    Cocoa.release(it.window)
+    Rt.pool_pop(pool)
+}
+
+priv fn title(h: u64, name: str) needs { Cocoa } {
+    if shown(h, .Main) is .Some(m) {
+        Cocoa.set_title(m.window, ns(name))
+        lights(m.window)
+    }
+}
+
+priv fn theme(h: u64, look: str, dark: bool) needs { Cocoa } {
+    Cocoa.set_appearance(app(), appearance(match look {
+        "system" => Option<bool>.None
+        "dark" => Option<bool>.Some(true)
+        _ => Option<bool>.Some(false)
+    }))
+    if shown(h, .Main) is .Some(m) {
+        Cocoa.set_background(m.window, paper(dark))
+        Cocoa.display_if_needed(m.window)
+        lights(m.window)
+    }
+}
+
+priv fn window_does(h: u64, what: str) needs { Cocoa } {
+    let .Some(m) = shown(h, .Main) else { return }
+    match what {
+        "zoom" => Cocoa.zoom(m.window, .None)
+        "small" => Cocoa.miniaturize(m.window, .None)
+        // The system gives no way to pull an edge from here.
+        "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw" => ()
+        _ => {
+            let .Some(e) = Cocoa.current_event(app()) else { return }
+            Cocoa.drag_window(m.window, e)
+        }
+    }
+}
+
+priv fn front(h: u64) needs { Cocoa } {
+    let .Some(m) = shown(h, .Main) else { return }
+    if Cocoa.is_miniaturized(m.window) { Cocoa.deminiaturize(m.window, .None) }
+    if !trying(h) {
+        Cocoa.key_and_front(m.window, .None)
+        Cocoa.activate(app(), true)
+    }
+}
+
+priv fn fullscreen(h: u64) needs { Cocoa } {
+    if shown(h, .Player) is .Some(p) { Cocoa.toggle_full_screen(p.window, .None) }
+}
+
+priv fn after(h: u64, ms: u64, tag: u64) needs { Gcd } {
+    let ctx = std.hot.box_new((h, tag))
+    Gcd.after_f(Gcd.time(0, ms.to_i64() * 1_000_000), Gcd.main_queue(), ctx, Gcd.timed())
+}
+
+priv fn watch(h: u64, fd: i32, write: bool) needs { Gcd } {
+    let key = fd.to_u64() * 2 + if write { 1u64 } else { 0u64 }
+    if (std.hot.with_box<Queue, bool>(h) { q => q.watched.contains(key) }) { return }
+    let ctx = std.hot.box_new((h, fd, write))
+    let kind = if write { Gcd.can_write() } else { Gcd.can_read() }
+    let source = Gcd.source_create(kind, fd.to_u64(), 0, Gcd.main_queue())
+    Gcd.set_context(source, ctx)
+    Gcd.set_handler(source, Gcd.watched())
+    std.hot.with_box_mut<Queue, ()>(h) { q => q.watched.insert(key, (source, ctx)) }
+    Gcd.resume(source)
+}
+
+priv fn unwatch(h: u64, fd: i32, write: bool) needs { Gcd } {
+    let key = fd.to_u64() * 2 + if write { 1u64 } else { 0u64 }
+    let found = std.hot.with_box_mut<Queue, Option<(Obj, u64)>>(h) { q => q.watched.remove(key) }
+    let .Some((source, ctx)) = found else { return }
+    Gcd.cancel(source)
+    Gcd.release_source(source)
+    std.hot.box_drop<(u64, i32, bool)>(ctx)
+}
+
+priv fn trash(path: str) -> bool needs { Cocoa, Rt } {
+    let pool = Rt.pool_push()
+    let done = Cocoa.trash_item(Cocoa.default_manager(Cocoa.NSFileManager()), Cocoa.file_url(Cocoa.NSURL(), ns(path)), .None, .None)
+    Rt.pool_pop(pool)
+    done
+}
+
+priv fn born(path: str) -> u64 needs { Cocoa, Rt } {
+    let pool = Rt.pool_push()
+    let seconds: f64 = 0.0
+    if Cocoa.attributes(Cocoa.default_manager(Cocoa.NSFileManager()), ns(path), .None) is .Some(about) {
+        if Cocoa.object_for(about, ns("NSFileCreationDate")) is .Some(date) { seconds = Cocoa.since_1970(date) }
+    }
+    Rt.pool_pop(pool)
+    if seconds > 0.0 { seconds.to_u64() } else { 0 }
+}
+
+/// An address in the person's own browser.
+priv fn open_web(url: str) needs { Cocoa, Rt } {
+    let pool = Rt.pool_push()
+    if Cocoa.url_with(Cocoa.NSURL(), ns(url)) is .Some(address) {
+        let _ = Cocoa.open_url(Cocoa.shared_workspace(Cocoa.NSWorkspace()), address)
+    }
+    Rt.pool_pop(pool)
+}
+
+pub layer Mac(queue: u64): Host needs { Cocoa, Rt, Gcd, Imps, objc.BlockRuntime } {
+    fn begin(trying: bool) { provide { std.mem.Arena } { begin(queue, trying) } }
+    fn run(app: u64) { run(queue, app) }
+    fn app() -> u64 { std.hot.with_box<Queue, u64>(queue) { q => q.app } }
+    fn take() -> Vec<Event> { take(queue) }
+    fn open_main(name: str, url: str) { provide { std.mem.Arena } { open_main(queue, name, url) } }
+    fn open_player(name: str, url: str) { provide { std.mem.Arena } { open_player(queue, name, url) } }
+    fn open_studio() { provide { std.mem.Arena } { open_studio(queue) } }
+    fn close(view: View) { close(queue, view) }
+    fn load(view: View, url: str) { if shown(queue, view) is .Some(s) { go(s.view, url) } }
+    fn eval(view: View, script: str) { if shown(queue, view) is .Some(s) { Cocoa.evaluate(s.view, ns(script), .None) } }
+    fn ask_eval(view: View, script: str, tag: u64) { ask_eval(queue, view, script, tag) }
+    fn title(text: str) { title(queue, text) }
+    fn theme(look: str, dark: bool) { theme(queue, look, dark) }
+    fn window(what: str) { window_does(queue, what) }
+    fn front() { front(queue) }
+    fn fullscreen() { fullscreen(queue) }
+    fn menus(spec: std.json.Value, name: str, version: str) { provide { std.mem.Arena } { menus(queue, spec, name, version) } }
+    fn choose(what: Choose, tag: u64) { choose(queue, what, tag) }
+    fn sample_colour(tag: u64) { sample_colour(queue, tag) }
+    fn respond(task: u64, status: i64, kind: str, policy: str, body: [u8]) { respond(queue, task, status, kind, policy, body) }
+    fn studio_size(width: f64, height: f64, scale: f64) { studio_size(queue, width, height) }
+    fn snapshot(x: f64, y: f64, w: f64, h: f64, width: f64, tag: u64) { snapshot(queue, rect(x, y, w, h), width, tag) }
+    fn pdf(x: f64, y: f64, w: f64, h: f64, tag: u64) { make_pdf(queue, rect(x, y, w, h), tag) }
+    fn after(ms: u64, tag: u64) { after(queue, ms, tag) }
+    fn watch(fd: i32, write: bool) { watch(queue, fd, write) }
+    fn unwatch(fd: i32, write: bool) { unwatch(queue, fd, write) }
+    fn trash(path: str) -> bool { trash(path) }
+    fn open_web(url: str) { open_web(url) }
+    fn folders(home: str, name: str) -> (str, str) { ("$home/Documents/$name", "$home/Library/Application Support/$name") }
+    fn font_folders(home: str) -> Vec<str> { ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts"] }
+    fn born(path: str) -> u64 { born(path) }
+    fn later(ctx: u64) { Gcd.async_f(Gcd.global_queue(0x11, 0), ctx, Gcd.work()) }
+    fn quit() { Cocoa.terminate(app(), .None) }
+    fn outside(may: bool) {}
+    fn bridge(path: str, word: str) -> u64 { 0 }
+}

@@ -1,0 +1,68 @@
+/// The window, the webview and what else is the system's. One layer per system of the service `design.host.Host`.
+Package {
+    name: "design.host"
+    deps: [Dep { name: "objc", allow_ffi: true }]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "design_*", "@indirect", "objc_*", "sel_*", "class_addMethod", "dispatch_*", "_dispatch_*", "_Block_copy", "_Block_release",
+            "pthread_main_np", "OctropyDesignHost", "HTTPBody", "HTTPBodyStream", "NSAppearance", "NSApplication", "NSArray",
+            "NSBitmapImageRep", "NSColor", "NSColorSampler", "NSColorSpace", "NSData", "NSDictionary", "NSEvent",
+            "NSFileManager", "NSHTTPURLResponse", "NSJSONSerialization", "NSMenu", "NSMenuItem", "NSMutableArray",
+            "NSMutableDictionary", "NSNumber", "NSOpenPanel", "NSSavePanel", "NSScreen", "NSString", "NSURL", "NSURLRequest",
+            "NSView", "NSWindow", "NSWorkspace", "sharedWorkspace", "openURL:", "TIFFRepresentation", "URL", "URLWithString:", "URLs", "UTF8String", "WKPDFConfiguration",
+            "WKPreferences", "WKSnapshotConfiguration", "WKUserScript", "WKWebViewConfiguration", "WKWebsiteDataStore",
+            "_internalDebugFeatures", "_setEnabled:forInternalDebugFeature:", "_setWindowOcclusionDetectionEnabled:",
+            "absoluteString", "activateIgnoringOtherApps:", "addItem:", "addObject:", "addScriptMessageHandler:name:",
+            "addSubview:", "addUserScript:", "alloc", "allowsDirectories", "allowsMultipleSelection", "appearanceNamed:",
+            "array", "autorelease", "backingScaleFactor", "beginSheetModalForWindow:completionHandler:", "blueComponent", "body",
+            "bounds", "center", "class_addMethod", "close", "colorUsingColorSpace:", "colorWithSRGBRed:green:blue:alpha:",
+            "configuration", "contentView", "count", "createPDFWithConfiguration:completionHandler:", "currentEvent",
+            "dataWithBytes:length:", "dataWithJSONObject:options:error:", "defaultManager", "deminiaturize:", "description",
+            "dictionary", "didFinish", "didReceiveData:", "didReceiveResponse:", "displayIfNeeded",
+            "evaluateJavaScript:completionHandler:", "fileURLWithPath:", "frame", "getBytes:length:", "greenComponent",
+            "hasBytesAvailable", "imageRepWithData:", "init", "initWithBytes:length:encoding:",
+            "initWithContentRect:styleMask:backing:defer:", "initWithFrame:", "initWithFrame:configuration:",
+            "initWithSource:injectionTime:forMainFrameOnly:", "initWithTitle:", "initWithTitle:action:keyEquivalent:",
+            "initWithURL:statusCode:HTTPVersion:headerFields:", "isFileURL", "isMiniaturized", "key", "length", "loadRequest:",
+            "mainMenu", "makeFirstResponder:", "makeKeyAndOrderFront:", "miniaturize:", "mouseLocation", "new",
+            "nonPersistentDataStore", "numberWithBool:", "numberWithDouble:", "numberWithInteger:",
+            "numberWithUnsignedLongLong:", "objectAtIndex:", "open", "openPanel", "orderFront:",
+            "orderFrontStandardAboutPanelWithOptions:", "path", "performKeyEquivalent:", "performWindowDragWithEvent:",
+            "preferences", "read:maxLength:", "redComponent", "release", "representationUsingType:properties:",
+            "representedObject", "request", "requestWithURL:", "retain", "run", "runModal", "sRGBColorSpace", "savePanel",
+            "screens", "separatorItem", "setAcceptsMouseMovedEvents:", "setActivationPolicy:", "setAllowTransparentBackground:",
+            "setAllowedFileTypes:", "setAllowsMultipleSelection:", "setAppearance:", "setAutoenablesItems:",
+            "setAutoresizingMask:", "setBackgroundColor:", "setCanChooseDirectories:", "setCanChooseFiles:",
+            "setCanCreateDirectories:", "setContentMinSize:", "setContentView:", "setDelegate:", "setElementFullscreenEnabled:",
+            "setFrame:", "setFrameOrigin:", "setHidden:", "setKeyEquivalentModifierMask:", "setLevel:", "setMainMenu:",
+            "setNameFieldStringValue:", "setNavigationDelegate:", "setObject:forKey:", "setRect:", "setReleasedWhenClosed:",
+            "setRepresentedObject:", "setServicesMenu:", "setSnapshotWidth:", "setSubmenu:", "setTarget:", "setTitle:",
+            "setTitleVisibility:", "setTitlebarAppearsTransparent:", "setTitlebarSeparatorStyle:", "setUIDelegate:",
+            "setURLSchemeHandler:forURLScheme:", "setUnderPageBackgroundColor:", "setPageZoom:", "attributesOfItemAtPath:error:", "objectForKey:", "timeIntervalSince1970", "setValue:forKey:", "setWebsiteDataStore:",
+            "sharedApplication", "showSamplerWithSelectionHandler:", "standardWindowButton:", "superview",
+            "takeSnapshotWithConfiguration:completionHandler:", "terminate:", "toggleFullScreen:",
+            "trashItemAtURL:resultingItemURL:error:", "type", "unsignedLongLongValue", "userContentController",
+            "valueForHTTPHeaderField:", "webView", "window", "zoom:",
+        ]
+        macos: Link { frameworks: ["AppKit", "WebKit", "Foundation"] }
+        // Built for Windows from Linux: apps/windows.sh says where Microsoft's WebView2 kit and the Windows SDK are.
+        windows: Link {
+            c_sources: ["windows.c"]
+            c_flags: ["-std=c17"]
+            libs: ["WebView2LoaderStatic", "user32", "gdi32", "ole32", "oleaut32", "shell32", "shlwapi", "advapi32", "crypt32", "ws2_32", "version"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        // The folders of Debian's and of Arch's headers: a folder that is not there does no harm.
+        linux: Link {
+            c_sources: ["linux.c"]
+            c_flags: [
+                "-std=gnu11", "-pthread",
+                "-I/usr/include/webkitgtk-4.1", "-I/usr/include/libsoup-3.0", "-I/usr/include/gtk-3.0", "-I/usr/include/pango-1.0",
+                "-I/usr/include/harfbuzz", "-I/usr/include/cairo", "-I/usr/include/gdk-pixbuf-2.0", "-I/usr/include/atk-1.0",
+                "-I/usr/include/gio-unix-2.0", "-I/usr/include/glib-2.0", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/glib-2.0/include", "-I/usr/include/freetype2", "-I/usr/include/fribidi", "-I/usr/include/pixman-1",
+            ]
+            libs: ["webkit2gtk-4.1", "javascriptcoregtk-4.1", "gtk-3", "gdk-3", "cairo", "gio-2.0", "gobject-2.0", "glib-2.0", "soup-3.0", "m"]
+        }
+    } }
+}

@@ -1,6 +1,7 @@
-/// Agents on this computer, such as Claude Code: they speak MCP. `design mcp` is what they start; it only passes lines on to the
-/// app that is open, over a socket that nothing outside this computer can reach, and with a word that stands in a file only this
-/// person can read. Here the app's side of it: the door and the protocol. What the tools do is in tools.blood.
+/// Agents on this computer, such as Claude Code: they speak MCP. `design mcp` is what they start; it passes lines on to the app,
+/// over a socket that nothing outside this computer can reach, and with a word that stands in a file only this person can read.
+/// Until an agent uses the app, a closed one stays closed. Here the app's side of it: the door and the protocol. What the tools
+/// do is in tools.blood.
 namespace design.app
 
 /// What is known of an agent that is connected.
@@ -50,10 +51,12 @@ pub struct Agents {
     calls: Map<u64, Call>
     /// The icons, once somebody asked for one.
     icons: str
+    /// Tools asked for while the page was still loading: the first use of one may be what opened the app.
+    early: Vec<(u64, str)>
 }
 
 fn Agents.new() -> Agents {
-    Agents { listener: -1, word: "", conns: [], last: 0, agents: [], drafts: [], calls: Map.new(), icons: "" }
+    Agents { listener: -1, word: "", conns: [], last: 0, agents: [], drafts: [], calls: Map.new(), icons: "", early: [] }
 }
 
 priv fn door(keep: str) -> str { std.path.join(keep, "agents") }
@@ -122,6 +125,8 @@ fn App.agent_ready(mut app: App, fd: i32, write: bool) -> bool needs { Sys, desi
 /// Lets go of one that has left, once it has all it asked for.
 fn App.part_with(mut app: App, id: u64) needs { Sys, design.host.Host } {
     let .Some(i) = app.conn(id) else { return }
+    // What it asked while the page was loading is still owed too.
+    for e in app.agents.early { if e.0 == id { return } }
     if app.agents.conns[i].left && app.agents.conns[i].owed == 0 && app.agents.conns[i].sock.out.len() == 0 { app.hang_up_agent(id) }
 }
 
@@ -212,37 +217,50 @@ fn App.line_of(mut app: App, id: u64, line: str) needs { Sys, design.host.Host }
     let number = at(ask, "id")
     if number == .Null { return }
     let method = word(ask, "method")
-    match method {
+    if method == "tools/call" {
+        if !app.ready {
+            app.agents.early.push((id, line.clone()))
+        } else {
+            app.call_tool(id, number, at(ask, "params"))
+        }
+        return
+    }
+    if method == "initialize" {
+        let info = at(at(ask, "params"), "clientInfo")
+        let said: str = maybe_word(info, "title") ?? maybe_word(info, "name") ?? "Agent"
+        let known: str = if said == "claude-code" { "Claude Code" } else if said == "codex-mcp-client" { "Codex" } else if said == "cursor-vscode" { "Cursor" } else { said }
+        let name = clean(known)
+        let short: str = if name.len() > 40 { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..40].to_vec()) } else { name }
+        let kept: Vec<Agent> = []
+        for a in app.agents.agents { if a.id != id { kept.push(a.clone()) } }
+        kept.push(Agent { id: id, name: short, doing: "", path: .None, frame: "", when: 0 })
+        app.agents.agents = kept
+        app.show_agents()
+    }
+    app.send_agent(id, answered(number, method, at(ask, "params")))
+}
+
+/// The line that answers what needs no canvas. `design mcp` says the same while the app is closed.
+priv fn answered(number: std.json.Value, method: str, params: std.json.Value) -> str needs { Sys } {
+    let result: std.json.Value = match method {
         "initialize" => {
-            let params = at(ask, "params")
-            let info = at(params, "clientInfo")
-            let said: str = maybe_word(info, "title") ?? maybe_word(info, "name") ?? "Agent"
-            let known: str = if said == "claude-code" { "Claude Code" } else if said == "codex-mcp-client" { "Codex" } else if said == "cursor-vscode" { "Cursor" } else { said }
-            let name = clean(known)
-            let short: str = if name.len() > 40 { std.text.from_utf8_lossy(std.bytes.of_str(name)[0..40].to_vec()) } else { name }
-            let kept: Vec<Agent> = []
-            for a in app.agents.agents { if a.id != id { kept.push(a.clone()) } }
-            kept.push(Agent { id: id, name: short, doing: "", path: .None, frame: "", when: 0 })
-            app.agents.agents = kept
-            app.show_agents()
-            let guide = own_text("guide.md")
-            let first = std.text.splitn(guide, "\n# ", 2)
+            let first = std.text.splitn(own_text("guide.md"), "\n# ", 2)
             let start: str = if first.len() > 0 { std.text.join(std.text.splitn(first[0], "# start\n", 2), "") } else { "" }
-            app.reply(id, number, object([
+            object([
                 ("protocolVersion", text(maybe_word(params, "protocolVersion") ?? "2025-06-18")),
                 ("capabilities", parsed("{\"tools\":{}}")),
                 ("serverInfo", object([("name", text("octropy-design")), ("title", text(NAME)), ("version", text(VERSION))])),
                 ("instructions", text(start)),
-            ]))
+            ])
         }
-        "ping" => app.reply(id, number, parsed("{}"))
-        "tools/list" => app.reply(id, number, object([("tools", tool_list())]))
-        "tools/call" => app.call_tool(id, number, at(ask, "params"))
+        "ping" => parsed("{}")
+        "tools/list" => object([("tools", tool_list())])
         _ => {
             let error = object([("code", std.json.Value.from_i64(-32601)), ("message", text("unknown method"))])
-            app.send_agent(id, object([("jsonrpc", text("2.0")), ("id", number), ("error", error)]).encode())
+            return object([("jsonrpc", text("2.0")), ("id", number.clone()), ("error", error)]).encode()
         }
     }
+    object([("jsonrpc", text("2.0")), ("id", number.clone()), ("result", result)]).encode()
 }
 
 fn App.reply(mut app: App, conn: u64, number: std.json.Value, result: std.json.Value) needs { Sys, design.host.Host } {

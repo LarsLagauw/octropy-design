@@ -1,7 +1,7 @@
 /// The program.
 Package {
     name: "design.app"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "design.app.main"
     deps: [
         Dep { name: "design.canvas" }

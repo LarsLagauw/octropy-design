@@ -79,4 +79,41 @@ try:
 finally:
     page.terminate(); page.wait()
     shutil.rmtree(home)
+
+# The app closed: an agent that only connects opens nothing, and its first use of a tool does. The program is copied out of the
+# app around it, so that it starts itself, with this test's folder, and not the installed app.
+home = tempfile.mkdtemp(prefix='design-agents')
+env = dict(os.environ, DESIGN_HOME=home, DESIGN_OCTROPY=home + '/none', DESIGN_TRY=home + '/try.js')
+open(home + '/try.js', 'w').write('')
+program = os.path.realpath(shutil.copy(app, home + '/' + os.path.basename(app)))  # as the system will name it
+mcp = subprocess.Popen([program, 'mcp'], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+n = 0
+def shut():  # the app this test opened, by the one path that only it has
+    for line in subprocess.run(['ps', '-axo', 'pid=,args='], capture_output=True, text=True).stdout.splitlines():
+        pid, _, args = line.strip().partition(' ')
+        if args.strip() == program: os.kill(int(pid), 15)
+    time.sleep(0.5)
+try:
+    mcp.stdin.write('{"jsonrpc": "2.0", "id": 1, "meth'); mcp.stdin.flush(); time.sleep(0.3)
+    mcp.stdin.write('od": "initialize", "params": {"clientInfo": {"name": "claude-code"}}}\n'); mcp.stdin.flush(); n = 1
+    hi = json.loads(mcp.stdout.readline())['result']
+    ok('with the app closed it says hello all the same', hi['serverInfo']['name'] == 'octropy-design' and 'get_canvas' in hi['instructions'], hi)
+    mcp.stdin.write('{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
+    ok('and lists its tools', len(rpc('tools/list')['tools']) == len(tools))
+    time.sleep(1.5)
+    ok('without opening the app', not os.path.exists(home + '/.own/agents'))
+    ok('the first tool opens it and is answered', 'canvas' in call('create_canvas', name='Cold'), '')
+    ok('it is open now', os.path.exists(home + '/.own/agents'))
+    call('save_decision', text='Kept closed until now.')
+    c = call('get_canvas'); ok('the app knows who it is', c['decisions'][0]['by'] == 'Claude Code', c)
+    mcp.stdin.close(); ok('and it leaves when the agent does', mcp.wait(10) == 0)
+    shut()
+    asked = ''.join(json.dumps(dict(jsonrpc='2.0', id=i, method=m, params=p)) + '\n' for i, m, p in
+        [(1, 'initialize', {}), (2, 'tools/call', {'name': 'list_canvases', 'arguments': {}})])
+    said = subprocess.run([program, 'mcp'], env=env, input=asked, capture_output=True, text=True, timeout=60).stdout.splitlines()
+    ok('one that asks and closes its input at once is answered while the app still loads', len(said) == 2, said)
+finally:
+    mcp.kill(); mcp.wait()
+    shut()
+    shutil.rmtree(home)
 print(f'{bad} BAD' if bad else 'ALL GOOD'); sys.exit(bool(bad))

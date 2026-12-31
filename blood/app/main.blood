@@ -150,20 +150,8 @@ priv fn reach() -> Option<std.os.Fd> needs { Sys, design.host.Host } {
     .None
 }
 
-/// `design mcp`: from the agent to the app and back. Opens the app when it is closed.
+/// `design mcp`: from the agent to the app and back. A closed app is opened only when the agent first uses it.
 priv fn pass_on() -> u8 needs { Sys, design.host.Host } {
-    let found = reach()
-    let .Some(line) = found else {
-        std.sys.Stdio.eprintln("Octropy Design does not answer. Open it and try again.")
-        return 1
-    }
-    let code = carry(line)
-    std.sys.Net.close(move line) catch { std.sys.IoError { .. } => () }
-    code
-}
-
-/// Carries lines both ways until the app hangs up.
-priv fn carry(line: std.os.Fd) -> u8 needs { Sys, design.host.Host } {
     // What is asked comes on standard input. Windows cannot wait for that beside a socket, so a bridge makes one of it.
     let asked: i32 = if std.os.target() is .Windows {
         match move bridged("") {
@@ -171,8 +159,80 @@ priv fn carry(line: std.os.Fd) -> u8 needs { Sys, design.host.Host } {
             .None => return 1
         }
     } else { 0 }
+    match move knock() {
+        .Some(line) => carry(asked, move line, [], false)
+        .None => in_its_place(asked)
+    }
+}
+
+/// Reads more of what the agent says, onto the end of `into`. 0 when it has said all.
+priv fn hear(asked: i32, mut into: std.bytes.Bytes) -> u64 needs { Sys } {
+    if std.os.target() is .Windows {
+        let fd = std.os.from_raw(asked)
+        let got = std.sys.Net.recv_upto(fd, mut into, 65536) catch { std.sys.IoError { .. } => 0 }
+        let _ = std.os.into_raw(move fd)
+        got
+    } else {
+        std.sys.Stdio.read_in(mut into) catch { std.sys.IoError { .. } => 0 }
+    }
+}
+
+priv fn say(line: str) needs { Sys } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => () }
+}
+
+/// The app is closed. What an agent asks as it starts we answer ourselves; the first use of a tool opens the app.
+priv fn in_its_place(asked: i32) -> u8 needs { Sys, design.host.Host } {
+    let pending = std.bytes.Bytes.new()
+    let used: u64 = 0
+    let hello: str = ""
+    loop {
+        let end: Option<u64> = .None
+        for i in used..pending.len() {
+            if pending.byte(i) == '\n' {
+                end = .Some(i)
+                break
+            }
+        }
+        let .Some(n) = end else {
+            if hear(asked, mut pending) == 0 { return 0 }
+            continue
+        }
+        let line = std.text.from_utf8_lossy(pending.view_range(used, n).to_vec())
+        used = n + 1
+        let ask = parsed(line)
+        let number = at(ask, "id")
+        if number == .Null { continue }
+        let method = word(ask, "method")
+        if method != "tools/call" {
+            if method == "initialize" { hello = line.clone() }
+            say(answered(number, method, at(ask, "params")))
+            continue
+        }
+        let found = reach()
+        let .Some(sock) = found else {
+            let why = object([("content", one_piece("Octropy Design does not answer. Open it and try again.")), ("isError", flag(true))])
+            say(object([("jsonrpc", text("2.0")), ("id", number), ("result", why)]).encode())
+            continue
+        }
+        // The app learns who is asking from the hello, which goes ahead of the call. That was answered already, so what the
+        // app says to it, its first line, goes nowhere: however long the app takes to start.
+        let first = std.bytes.of_str(if hello.len() > 0 { "$hello\n$line\n" } else { "$line\n" })
+        for i in used..pending.len() { first.push(pending.byte(i)) }
+        return carry(asked, move sock, first, hello.len() > 0)
+    }
+}
+
+/// Carries lines both ways until the app hangs up; `first` goes to it before anything else. With `unasked`, the first line
+/// that comes back is not passed on.
+priv fn carry(asked: i32, move line: std.os.Fd, first: Vec<u8>, unasked: bool) -> u8 needs { Sys, design.host.Host } {
+    let skip = unasked
+    if first.len() > 0 { std.sys.Net.send(line, first.view_of()) catch { std.sys.IoError { .. } => () } }
     let opened = try std.sys.Poll.open()
-    let .Ok(poller) = opened else { return 1 }
+    let .Ok(poller) = opened else {
+        std.sys.Net.close(move line) catch { std.sys.IoError { .. } => () }
+        return 1
+    }
     let raw = line.borrow().raw_fd()
     let watching = try {
         std.sys.Poll.register(mut poller, asked, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
@@ -188,15 +248,7 @@ priv fn carry(line: std.os.Fd) -> u8 needs { Sys, design.host.Host } {
         for e in events {
             let into = std.bytes.Bytes.new()
             if e.token.raw == 0 && asking {
-                let got: u64 = if std.os.target() is .Windows {
-                    let fd = std.os.from_raw(asked)
-                    let n = std.sys.Net.recv_upto(fd, mut into, 65536) catch { std.sys.IoError { .. } => 0 }
-                    let _ = std.os.into_raw(move fd)
-                    n
-                } else {
-                    std.sys.Stdio.read_in(mut into) catch { std.sys.IoError { .. } => 0 }
-                }
-                if got == 0 {
+                if hear(asked, mut into) == 0 {
                     asking = false
                     std.sys.Poll.deregister(mut poller, asked) catch { std.sys.IoError { .. } => () }
                     std.sys.Net.shutdown_write(line) catch { std.sys.IoError { .. } => () }
@@ -208,12 +260,21 @@ priv fn carry(line: std.os.Fd) -> u8 needs { Sys, design.host.Host } {
                 if got == 0 {
                     done = true
                 } else {
-                    std.sys.Stdio.write_out(into.view_of()) catch { std.sys.IoError { .. } => () }
+                    let from: u64 = 0
+                    if skip {
+                        while from < into.len() && into.byte(from) != '\n' { from += 1 }
+                        if from < into.len() {
+                            from += 1
+                            skip = false
+                        }
+                    }
+                    if from < into.len() { std.sys.Stdio.write_out(into.view_range(from, into.len())) catch { std.sys.IoError { .. } => () } }
                 }
             }
         }
         if done { break }
     }
     std.sys.Poll.close(mut poller) catch { std.sys.IoError { .. } => () }
+    std.sys.Net.close(move line) catch { std.sys.IoError { .. } => () }
     0
 }

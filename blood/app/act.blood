@@ -309,6 +309,12 @@ fn App.now_ready(mut app: App, ask: std.json.Value) needs { Sys, design.host.Hos
         app.tell(object([("go to", text(link))]))
         app.link = .None
     }
+    app.show_agents()
+    while app.agents.early.len() > 0 {
+        let (id, line) = app.agents.early.remove(0) catch { std.NotFound { .. } => break }
+        app.line_of(id, line)
+        app.part_with(id)
+    }
     if app.trying is .Some(script) {
         let read = try std.sys.Fs.read(script)
         if read is .Ok(b) { design.host.Host.eval(.Main, std.text.from_utf8_lossy(b)) }

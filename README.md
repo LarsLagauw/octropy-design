@@ -27,7 +27,7 @@ and what else is the system's) and `app`. `web/` is the interface.
 | Test it | `tests/run.sh` (the code and the app itself), `tests/agents.py` (an agent over MCP), `tests/net.sh` (working together, needs an Octropy) |
 | Measure it | `tests/measure.sh` (Mac) |
 | Make the app | `apps/mac.sh` (on a Mac), `apps/linux.sh` (on Linux, with clang 19 and the headers of GTK 3 and WebKitGTK 4.1), `apps/windows.sh`; they put it in `target/apps/` |
-| Let an agent design along | the app says how: Agents, then the plus. For Claude Code: `claude mcp add octropy-design -- <program> mcp` |
+| Let an agent design along | the app says how: Agents, then the plus. For Claude Code: `claude mcp add octropy-design -- <program> mcp`. A closed app opens when the agent first uses it, not when it connects |
 
 The tests of the app need a release build: `cd blood && blood build app --release -o ../target/release/design`.
 
